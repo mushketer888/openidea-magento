@@ -213,8 +213,8 @@ pub fn parse_di(xml: &str) -> (Vec<PreferenceDecl>, Vec<PluginDecl>) {
 /// Class name → the XML elements naming it in an attribute, across the project.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Usages {
-    /// Names declared by `<virtualType>` anywhere.
-    pub virtual_types: std::collections::BTreeSet<String>,
+    /// Virtual type name → its `<virtualType>` declarations.
+    pub virtual_types: BTreeMap<String, Vec<Dispatch>>,
     pub root: String,
     pub classes: BTreeMap<String, Vec<Usage>>,
     /// Event name → the `dispatch(` calls naming it.
@@ -293,7 +293,15 @@ pub fn collect_usages(usages: &mut Usages, path: &str, xml: &str) {
                         continue;
                     };
                     if tag == "virtualType" && a.key.as_ref() == "name" {
-                        usages.virtual_types.insert(value.trim().to_owned());
+                        let declaration = Dispatch {
+                            path: path.to_owned(),
+                            line,
+                        };
+                        usages
+                            .virtual_types
+                            .entry(value.trim().to_owned())
+                            .or_default()
+                            .push(declaration);
                     }
                     match a.key.as_ref() {
                         "class" => class_attr = Some(value.trim().to_owned()),

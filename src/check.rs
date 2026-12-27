@@ -93,7 +93,7 @@ pub fn unknown_classes(
             // reload are reported until the next one.
             let fqn = fqn.split("::").next().unwrap_or(fqn);
             !declared.contains(&n.value.as_str())
-                && !usages.virtual_types.contains(fqn)
+                && !usages.virtual_types.contains_key(fqn)
                 && !exists(project, index, fqn)
         })
         .map(|n| {

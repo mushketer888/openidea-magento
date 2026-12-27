@@ -27,8 +27,16 @@ pub fn xml_definition(
     }
     let Some((value, start, _)) = text::xml_string_at(&doc.text, offset) else {
         // A class written between tags: `xsi:type="object"`, `source_model`.
-        return element_text(&doc.text, offset)
+        let Some(name) = element_text(&doc.text, offset)
             .map(|t| t.split("::").next().unwrap_or(t).trim_start_matches('\\'))
+        else {
+            return Vec::new();
+        };
+        let declared = virtual_type_locations(usages, doc, name);
+        if !declared.is_empty() {
+            return declared;
+        }
+        return Some(name)
             .filter(|t| t.contains('\\'))
             .and_then(|fqn| class_location(index, doc, fqn))
             .into_iter()
@@ -80,6 +88,11 @@ pub fn xml_definition(
             .collect();
     }
 
+    let declared = virtual_type_locations(usages, doc, &value);
+    if !declared.is_empty() {
+        return declared;
+    }
+
     if value.contains('\\')
         && let Some(location) = class_location(index, doc, &value)
     {
@@ -102,6 +115,17 @@ fn method_location(
     find_method(index, doc, fqn, method)
         .map(|(path, line)| location(path, line))
         .or_else(|| class_location(index, doc, fqn))
+}
+
+/// Where di.xml declares the virtual type `name`, empty if it is not one.
+fn virtual_type_locations(usages: Option<&Usages>, doc: &Document, name: &str) -> Vec<Location> {
+    usages
+        .filter(|_| doc.path.ends_with("/di.xml"))
+        .and_then(|u| u.virtual_types.get(name.trim_start_matches('\\')))
+        .into_iter()
+        .flatten()
+        .map(|d| location(d.path.clone(), d.line))
+        .collect()
 }
 
 /// The text between two tags around `offset`.

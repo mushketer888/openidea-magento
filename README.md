@@ -31,7 +31,7 @@ Magento 2 / Adobe Commerce / Mage-OS development support for [OpenIDEA](https://
   served by `webapi.xml` has a gutter icon leading to its route.
 - **More clicks in XML** — `…Factory` and `…\Proxy` open the class they are
   generated from; class names between tags (`xsi:type="object"`,
-  `source_model`) open too; `<module name="…"/>` opens that module's
+  `source_model`) open too; a virtual type name opens its `<virtualType>`; `<module name="…"/>` opens that module's
   `module.xml`.
 - **Templates** — `Vendor_Module::path.phtml` in XML or PHP opens the module's
   template file. Theme overrides are not followed.

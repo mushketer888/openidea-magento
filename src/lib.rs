@@ -653,6 +653,28 @@ mod tests {
     }
 
     #[test]
+    fn virtual_type_name_opens_its_declaration() {
+        let mock = workspace();
+        mock.add_file(
+            "app/code/Acme/Shop/etc/frontend/di.xml",
+            "<config>\n <virtualType name=\"ShopValidator\" type=\"Acme\\Shop\\Model\\Product\"/>\n</config>\n",
+        );
+        let mut plugin = MagentoPlugin::default();
+        plugin.handle_events(&[], &mock.invocation());
+        let doc = document(
+            "/project/app/code/Acme/Shop/etc/di.xml",
+            "xml",
+            "<config>\n <a xsi:type=\"object\">ShopValidator</a>\n <type name=\"ShopValidator\"/>\n</config>\n",
+        );
+        for (line, column) in [(1, 26), (2, 18)] {
+            let found = plugin.definition(&doc, Position::new(line, column));
+            assert_eq!(found.len(), 1, "line {line}: {found:?}");
+            assert!(found[0].path.ends_with("frontend/di.xml"), "{found:?}");
+            assert_eq!(found[0].range.start.line, 1);
+        }
+    }
+
+    #[test]
     fn setup_application_classes_are_known() {
         let mock = workspace();
         mock.add_dir("vendor/magento/framework");
