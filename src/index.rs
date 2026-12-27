@@ -2,7 +2,7 @@
 
 use crate::model::{self, DiFile, Dispatch, Module, ModuleIndex, Usages};
 use crate::text;
-use openidea_plugin::{TextQuery, host};
+use openidea_plugin::{NotificationLevel, TextQuery, host};
 
 const STORAGE_KEY: &str = "magento.index";
 /// Scanned di.xml files under `app/code` (the reverse gutter source).
@@ -19,9 +19,47 @@ const USAGE_GLOBS: [(&str, &str); 5] = [
     ("app/**/page_layout/*.xml", "vendor/**/page_layout/*.xml"),
 ];
 
+/// Storage is per plugin, not per project: each project gets its own keys.
+fn key(name: &str, root: &str) -> String {
+    format!("{name}:{root}")
+}
+
+/// Stores `json`; when the 64 MiB quota is full, other projects' indexes make
+/// room (they are rebuilt when those projects are opened again).
+fn save(name: &str, root: &str, json: &str) {
+    // Keys of 0.1.x, shared by all projects.
+    let _ = host::storage::delete(name);
+    let key = key(name, root);
+    if host::storage::set(&key, json).is_ok() {
+        return;
+    }
+    evict(root);
+    let (level, message) = match host::storage::set(&key, json) {
+        Ok(()) => (
+            NotificationLevel::Info,
+            "Index storage was full (64 MiB): indexes of other projects were removed. They are rebuilt when you open those projects.".to_owned(),
+        ),
+        Err(error) => (
+            NotificationLevel::Warning,
+            format!("Could not store the index, so navigation will be incomplete: {error}"),
+        ),
+    };
+    host::notify(level, "Magento", &message);
+}
+
+/// Deletes every stored index that is not of the project at `root`.
+fn evict(root: &str) {
+    let own = [key(STORAGE_KEY, root), key(USAGES_KEY, root)];
+    for stored in host::storage::keys("magento.").unwrap_or_default() {
+        if !own.contains(&stored) {
+            let _ = host::storage::delete(&stored);
+        }
+    }
+}
+
 /// The stored class usages of the project at `root`, if they were built.
 pub fn usages(root: &str) -> Option<Usages> {
-    let json = host::storage::get(USAGES_KEY).ok().flatten()?;
+    let json = host::storage::get(&key(USAGES_KEY, root)).ok().flatten()?;
     serde_json::from_str::<Usages>(&json)
         .ok()
         .filter(|u| u.root == root)
@@ -75,7 +113,7 @@ pub fn build_usages(project: &host::Project, index: &ModuleIndex) -> Option<Usag
     task.report(files.len() as u32, None, Some("plugin targets"));
     collect_heirs(&mut usages, project, index);
     if let Ok(json) = serde_json::to_string(&usages) {
-        let _ = host::storage::set(USAGES_KEY, &json);
+        save(USAGES_KEY, root, &json);
     }
     Some(usages)
 }
@@ -145,13 +183,16 @@ fn collect_heirs(usages: &mut Usages, project: &host::Project, index: &ModuleInd
 
 /// The project index: from storage when it is current, else a fresh scan (stored for later calls).
 pub fn cached(project: &host::Project, root: &str) -> Option<ModuleIndex> {
-    if let Some(json) = host::storage::get(STORAGE_KEY).ok().flatten()
-        && let Ok(index) = serde_json::from_str::<ModuleIndex>(&json)
-        && index.root == root
-    {
-        return Some(index);
-    }
-    Some(reload(project, root))
+    stored(root).or_else(|| Some(reload(project, root)))
+}
+
+/// The stored index of the project at `root`. All a provider may call: a scan
+/// does not fit its 500 ms budget while the IDE is busy.
+pub fn stored(root: &str) -> Option<ModuleIndex> {
+    let json = host::storage::get(&key(STORAGE_KEY, root)).ok().flatten()?;
+    serde_json::from_str::<ModuleIndex>(&json)
+        .ok()
+        .filter(|index| index.root == root)
 }
 
 /// Forces a rebuild and stores it.
@@ -160,10 +201,12 @@ pub fn reload(project: &host::Project, root: &str) -> ModuleIndex {
     // An empty index is not cached: the project may not be installed yet.
     let empty = index.modules.is_empty() && index.psr4.is_empty() && index.di.is_empty();
     let json = if empty { None } else { serde_json::to_string(&index).ok() };
-    let _ = match json {
-        Some(json) => host::storage::set(STORAGE_KEY, &json),
-        None => host::storage::delete(STORAGE_KEY),
-    };
+    match json {
+        Some(json) => save(STORAGE_KEY, root, &json),
+        None => {
+            let _ = host::storage::delete(&key(STORAGE_KEY, root));
+        }
+    }
     index
 }
 
@@ -286,6 +329,25 @@ mod tests {
     }
 
     #[test]
+    fn each_project_keeps_its_own_index() {
+        let mock = mock();
+        let project = mock.invocation().project().unwrap();
+        host::storage::set("magento.index", "old shared key").unwrap();
+        reload(&project, "/project");
+        save(STORAGE_KEY, "/other", "{}");
+        assert_eq!(
+            host::storage::keys("magento.").unwrap(),
+            ["magento.index:/other", "magento.index:/project"]
+        );
+        assert!(stored("/project").is_some());
+        evict("/project");
+        assert_eq!(
+            host::storage::keys("magento.").unwrap(),
+            ["magento.index:/project"]
+        );
+    }
+
+    #[test]
     fn detection_gates_the_index() {
         let plain = MockHost::install().with_capabilities(&["project.read", "storage"]);
         plain.add_file(
@@ -333,7 +395,7 @@ mod tests {
         let mock = MockHost::install().with_capabilities(&["project.read", "storage"]);
         let project = mock.invocation().project().unwrap();
         cached(&project, "/project").unwrap();
-        assert!(host::storage::get(STORAGE_KEY).unwrap().is_none());
+        assert!(host::storage::keys("magento.").unwrap().is_empty());
     }
 
     #[test]

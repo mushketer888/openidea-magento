@@ -221,6 +221,8 @@ pub struct Usages {
     pub events: BTreeMap<String, Vec<Dispatch>>,
     /// Event name → its `<event>` declarations in events.xml.
     pub observers: BTreeMap<String, Vec<Dispatch>>,
+    /// `event/observer` → the events.xml declarations giving it a class.
+    pub observer_names: BTreeMap<String, Vec<Dispatch>>,
     /// Preferences and plugins declared by packages in `vendor/`.
     pub di: Vec<DiFile>,
     /// `Class::method` → the webapi.xml routes calling it.
@@ -277,6 +279,7 @@ pub fn collect_usages(usages: &mut Usages, path: &str, xml: &str) {
     }
     let mut reader = quick_xml::Reader::from_str(xml);
     let (mut line, mut counted) = (0u32, 0usize);
+    let mut event = String::new();
     loop {
         let position = (reader.buffer_position() as usize).min(xml.len());
         line += xml.as_bytes()[counted..position]
@@ -348,6 +351,33 @@ pub fn collect_usages(usages: &mut Usages, path: &str, xml: &str) {
                                 line,
                                 tag: e.name().as_ref().to_owned(),
                             });
+                    }
+                }
+                if path.ends_with("/events.xml") {
+                    let get = |key: &str| {
+                        e.attributes()
+                            .flatten()
+                            .find(|a| a.key.as_ref() == key)
+                            .and_then(|a| {
+                                a.normalized_value(quick_xml::XmlVersion::Implicit1_0).ok()
+                            })
+                            .map(|v| v.trim().to_owned())
+                    };
+                    if tag == "event" {
+                        event = get("name").unwrap_or_default();
+                    } else if tag == "observer"
+                        && get("instance").is_some()
+                        && let Some(name) = get("name")
+                    {
+                        let declaration = Dispatch {
+                            path: path.to_owned(),
+                            line,
+                        };
+                        usages
+                            .observer_names
+                            .entry(format!("{event}/{name}"))
+                            .or_default()
+                            .push(declaration);
                     }
                 }
                 if tag == "service"

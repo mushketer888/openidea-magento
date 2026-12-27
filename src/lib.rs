@@ -22,9 +22,8 @@ pub struct MagentoPlugin {
 
 impl Plugin for MagentoPlugin {
     fn activate(&mut self, _ctx: &Context) -> Result<(), Error> {
-        // Everything is lazy: the index builds on the first provider call and
-        // lands in storage for later calls and sessions. The XML usages are too
-        // slow for a provider call, so they are built on editor events.
+        // Scanning is too slow for a provider call, so the module index and the
+        // XML usages are built on editor events and stored for later calls.
         host::subscribe(EventKind::FileOpened)?;
         host::subscribe(EventKind::EditorFocused)?;
         Ok(())
@@ -37,11 +36,12 @@ impl Plugin for MagentoPlugin {
         let Ok(root) = project.root() else {
             return;
         };
+        // Providers only read what is built here.
+        let Some(index) = index::cached(&project, &root) else {
+            return;
+        };
         if self.usages.as_ref().is_none_or(|u| u.root != root) {
-            self.usages = index::usages(&root).or_else(|| {
-                let index = index::cached(&project, &root)?;
-                index::build_usages(&project, &index)
-            });
+            self.usages = index::usages(&root).or_else(|| index::build_usages(&project, &index));
         }
     }
 
@@ -96,8 +96,9 @@ impl Providers for MagentoPlugin {
         at: Position,
         _trigger: Option<&str>,
     ) -> Vec<CompletionItem> {
-        if !doc.path.ends_with("/events.xml") {
-            return Vec::new();
+        let methods = self.method_completion(doc, at);
+        if !methods.is_empty() || !doc.path.ends_with("/events.xml") {
+            return methods;
         }
         let before = &doc.text[..text::offset_of(&doc.text, at.line, at.character)];
         let tag = &before[before.rfind('<').unwrap_or(0)..];
@@ -168,6 +169,7 @@ impl DiagnosticsProvider for MagentoPlugin {
         {
             found.extend(check::unknown_classes(&project, &index, usages, doc));
             found.extend(check::plugin_names(&project, &index, usages, doc));
+            found.extend(check::observer_names(usages, doc));
         }
         found
     }
@@ -182,11 +184,55 @@ impl MagentoPlugin {
         self.usages.as_ref()
     }
 
-    /// The document's project index (storage cache, else a fresh scan).
+    /// The document's project index, once an event or the command built it.
     fn index(&self, doc: &Document) -> Option<model::ModuleIndex> {
         let project = openidea_plugin::host::project_of(&doc.path)?;
         let root = project.root().ok()?;
-        index::cached(&project, &root)
+        index::stored(&root)
+    }
+}
+
+impl MagentoPlugin {
+    /// `method="…"` of an element naming its class: the class's public methods.
+    fn method_completion(&mut self, doc: &Document, at: Position) -> Vec<CompletionItem> {
+        if doc.language != "xml" {
+            return Vec::new();
+        }
+        let offset = text::offset_of(&doc.text, at.line, at.character);
+        let Some(open) = doc.text[..offset].rfind('<') else {
+            return Vec::new();
+        };
+        let close = doc.text[offset..]
+            .find('>')
+            .map_or(doc.text.len(), |i| offset + i);
+        let Some(typed) = doc.text[open..offset]
+            .rsplit_once("method=\"")
+            .map(|(_, typed)| typed)
+            .filter(|typed| !typed.contains('"'))
+        else {
+            return Vec::new();
+        };
+        let element = &doc.text[open..close];
+        let Some(fqn) = ["class=\"", "instance=\""]
+            .iter()
+            .find_map(|key| element.split_once(key)?.1.split_once('"'))
+            .map(|(fqn, _)| fqn.trim().trim_start_matches('\\'))
+        else {
+            return Vec::new();
+        };
+        let Some(index) = self.index(doc) else {
+            return Vec::new();
+        };
+        let start = Position::new(at.line, at.character.saturating_sub(typed.len() as u32));
+        nav::public_methods(&index, doc, fqn)
+            .into_iter()
+            .map(|(name, class)| {
+                let mut item = CompletionItem::new(&name, CompletionKind::Method);
+                item.replace = Some(Range::new(start, at));
+                item.detail = Some(class);
+                item
+            })
+            .collect()
     }
 }
 
@@ -197,6 +243,34 @@ mod tests {
     use super::*;
     use openidea_plugin::mock::MockHost;
     use openidea_plugin::{Range, TextMatch, TextSearch};
+
+    /// The plugin with the module index an editor event would have built.
+    fn indexed(mock: &MockHost) -> MagentoPlugin {
+        if let Some(project) = mock.invocation().project() {
+            index::cached(&project, "/project");
+        }
+        MagentoPlugin::default()
+    }
+
+    #[test]
+    fn providers_never_scan_and_events_build_the_missing_index() {
+        let mock = workspace();
+        let mut plugin = MagentoPlugin::default();
+        let di = document(
+            "/project/app/code/Acme/Shop/etc/di.xml",
+            "xml",
+            "<config/>",
+        );
+        assert!(plugin.line_markers(&di).is_empty());
+        assert!(plugin.diagnostics(&di).is_empty());
+        assert!(index::stored("/project").is_none());
+
+        // Usages left from before, the module index gone.
+        plugin.handle_events(&[], &mock.invocation());
+        host::storage::delete("magento.index:/project").unwrap();
+        plugin.handle_events(&[], &mock.invocation());
+        assert!(index::stored("/project").is_some());
+    }
 
     fn workspace() -> MockHost {
         let mock = MockHost::install().with_capabilities(&["project.read", "storage", "events"]);
@@ -238,20 +312,20 @@ mod tests {
 
     #[test]
     fn detection_gates_navigation() {
-        let _mock = workspace();
+        let mock = workspace();
         // The workspace() fixture has the framework marker: navigation works.
         let doc = document("/project/app/code/Acme/Shop/etc/di.xml", "xml", DI);
         assert_eq!(
-            MagentoPlugin::default().definition(&doc, Position::new(2, 76)).len(),
+            indexed(&mock).definition(&doc, Position::new(2, 76)).len(),
             1
         );
     }
 
     #[test]
     fn definition_on_preference_type_opens_class() {
-        let _mock = workspace();
+        let mock = workspace();
         let doc = document("/project/app/code/Acme/Shop/etc/di.xml", "xml", DI);
-        let mut plugin = MagentoPlugin::default();
+        let mut plugin = indexed(&mock);
         // Column inside `Acme\Shop\Model\Product` on line 2.
         let locations = plugin.definition(&doc, Position::new(2, 76));
         assert_eq!(locations.len(), 1, "{locations:?}");
@@ -264,9 +338,9 @@ mod tests {
 
     #[test]
     fn definition_on_plugin_type_opens_plugin_class() {
-        let _mock = workspace();
+        let mock = workspace();
         let doc = document("/project/app/code/Acme/Shop/etc/di.xml", "xml", DI);
-        let mut plugin = MagentoPlugin::default();
+        let mut plugin = indexed(&mock);
         // Column inside `Acme\Shop\Plugin\Price` on line 4.
         let locations = plugin.definition(&doc, Position::new(4, 50));
         assert_eq!(locations.len(), 1, "{locations:?}");
@@ -290,7 +364,7 @@ mod tests {
         );
         let php = "<?php\nnamespace Acme\\Shop\\Plugin;\nclass Price {\n    public function beforeExecute($s) {}\n    public function helper() {}\n    public function afterExecute($s, $r) {}\n}\n";
         let doc = document("/project/app/code/Acme/Shop/Plugin/Price.php", "php", php);
-        let markers = MagentoPlugin::default().line_markers(&doc);
+        let markers = indexed(&mock).line_markers(&doc);
         let lines: Vec<u32> = markers.iter().map(|m| m.line).collect();
         assert_eq!(lines, [2, 3, 5], "{markers:?}");
         let targets: Vec<(&str, u32)> = markers
@@ -309,10 +383,10 @@ mod tests {
 
     #[test]
     fn php_markers_point_to_di_and_plugins() {
-        let _mock = workspace();
+        let mock = workspace();
         let php = "<?php\nnamespace Acme\\Shop\\Model;\nclass Product {\n    public function execute() {}\n}\n";
         let doc = document("/project/app/code/Acme/Shop/Model/Product.php", "php", php);
-        let mut plugin = MagentoPlugin::default();
+        let mut plugin = indexed(&mock);
         let markers = plugin.line_markers(&doc);
         assert!(
             markers.iter().any(|m| m.tooltip.contains("Price")),
@@ -347,7 +421,7 @@ mod tests {
             "vendor/magento/module-x/view/frontend/layout/default.xml",
             "<page>\n  <block class=\"Acme\\Shop\\Model\\Product\"/>\n</page>\n",
         );
-        let mut plugin = MagentoPlugin::default();
+        let mut plugin = indexed(&mock);
         plugin.handle_events(&[], &mock.invocation());
         let php = "<?php\nnamespace Acme\\Shop\\Model;\nclass Product {\n}\n";
         let doc = document("/project/app/code/Acme/Shop/Model/Product.php", "php", php);
@@ -370,7 +444,7 @@ mod tests {
     fn template_reference_opens_the_module_template() {
         let mock = workspace();
         mock.add_file("app/code/Acme/Shop/view/frontend/templates/a/link.phtml", "<p>");
-        let mut plugin = MagentoPlugin::default();
+        let mut plugin = indexed(&mock);
         let xml = "<block template=\"Acme_Shop::a/link.phtml\"/>\n<argument xsi:type=\"string\">Acme_Shop::a/link.phtml</argument>\n";
         let layout = document(
             "/project/app/code/Acme/Shop/view/frontend/layout/default.xml",
@@ -395,8 +469,8 @@ mod tests {
 
     #[test]
     fn xml_method_attribute_opens_the_method() {
-        let _mock = workspace();
-        let mut plugin = MagentoPlugin::default();
+        let mock = workspace();
+        let mut plugin = indexed(&mock);
         let xml = "<route>\n  <service class=\"Acme\\Shop\\Model\\Product\"\n    method=\"execute\"/>\n</route>\n";
         let doc = document("/project/app/code/Acme/Shop/etc/webapi.xml", "xml", xml);
         let found = plugin.definition(&doc, Position::new(2, 14));
@@ -447,7 +521,7 @@ mod tests {
     #[test]
     fn inherited_methods_link_plugins_both_ways() {
         let mock = inheritance();
-        let mut plugin = MagentoPlugin::default();
+        let mut plugin = indexed(&mock);
         plugin.handle_events(&[], &mock.invocation());
         let handler = document(
             "/project/app/code/Acme/Shop/Plugin/ChildPlugin.php",
@@ -483,7 +557,7 @@ mod tests {
     #[test]
     fn layout_references_open_declarations_of_the_same_area() {
         let mock = inheritance();
-        let mut plugin = MagentoPlugin::default();
+        let mut plugin = indexed(&mock);
         plugin.handle_events(&[], &mock.invocation());
         let doc = document(
             "/project/app/code/Acme/Shop/view/frontend/layout/x.xml",
@@ -504,7 +578,7 @@ mod tests {
             "app/code/Acme/Shop/etc/events.xml",
             "<config>\n  <event name=\"customer_logout\"/>\n</config>\n",
         );
-        let mut plugin = MagentoPlugin::default();
+        let mut plugin = indexed(&mock);
         plugin.handle_events(&[], &mock.invocation());
         let events = document(
             "/project/app/code/Acme/Shop/etc/frontend/events.xml",
@@ -530,7 +604,7 @@ mod tests {
     #[test]
     fn missing_classes_and_wrong_module_names_warn() {
         let mock = workspace();
-        let mut plugin = MagentoPlugin::default();
+        let mut plugin = indexed(&mock);
         plugin.handle_events(&[], &mock.invocation());
         let di = document(
             "/project/app/code/Acme/Shop/etc/di.xml",
@@ -578,7 +652,7 @@ mod tests {
             "app/code/Acme/Shop/etc/module.xml",
             r#"<config><module name="Acme_Shop"/></config>"#,
         );
-        let mut plugin = MagentoPlugin::default();
+        let mut plugin = indexed(&mock);
         let xml = "<config>\n <a xsi:type=\"object\">Acme\\Shop\\Model\\Product</a>\n <type name=\"Acme\\Shop\\Model\\ProductFactory\"/>\n <sequence><module name=\"Acme_Shop\"/></sequence>\n</config>\n";
         let doc = document("/project/app/code/Acme/Shop/etc/di.xml", "xml", xml);
         for (line, column, file) in [
@@ -599,7 +673,7 @@ mod tests {
             "vendor/magento/module-x/etc/di.xml",
             "<config><type name=\"Acme\\Shop\\Model\\Product\"><plugin name=\"core\" type=\"Acme\\Shop\\Plugin\\Price\"/></type></config>",
         );
-        let mut plugin = MagentoPlugin::default();
+        let mut plugin = indexed(&mock);
         plugin.handle_events(&[], &mock.invocation());
         let di = document(
             "/project/app/code/Acme/Shop/etc/frontend/di.xml",
@@ -659,7 +733,7 @@ mod tests {
             "app/code/Acme/Shop/etc/frontend/di.xml",
             "<config>\n <virtualType name=\"ShopValidator\" type=\"Acme\\Shop\\Model\\Product\"/>\n</config>\n",
         );
-        let mut plugin = MagentoPlugin::default();
+        let mut plugin = indexed(&mock);
         plugin.handle_events(&[], &mock.invocation());
         let doc = document(
             "/project/app/code/Acme/Shop/etc/di.xml",
@@ -675,6 +749,78 @@ mod tests {
     }
 
     #[test]
+    fn observer_names_navigate_and_methods_complete() {
+        let mock = workspace();
+        mock.add_file(
+            "vendor/magento/module-x/etc/di.xml",
+            "<config><type name=\"A\\B\"><plugin name=\"p\" type=\"C\\D\"/></type></config>",
+        );
+        mock.add_file(
+            "vendor/magento/module-x/etc/events.xml",
+            "<config><event name=\"logout\">\n <observer name=\"core\" instance=\"C\\D\"/>\n</event></config>",
+        );
+        mock.add_file(
+            "app/code/Acme/Shop/Model/Job.php",
+            "<?php\nnamespace Acme\\Shop\\Model;\nclass Job\n{\n    public function run() {}\n    private function hidden() {}\n    public function __construct() {}\n}\n",
+        );
+        let mut plugin = indexed(&mock);
+        plugin.handle_events(&[], &mock.invocation());
+        let events = document(
+            "/project/app/code/Acme/Shop/etc/events.xml",
+            "xml",
+            "<config><event name=\"logout\">\n <observer name=\"core\" disabled=\"true\"/>\n <observer name=\"croe\" disabled=\"true\"/>\n</event></config>",
+        );
+        let found = plugin.diagnostics(&events);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].message.contains("croe"), "{found:?}");
+        let target = plugin.definition(&events, Position::new(1, 18));
+        assert_eq!(target.len(), 1, "{target:?}");
+        assert!(target[0].path.contains("module-x"), "{target:?}");
+
+        let crontab = document(
+            "/project/app/code/Acme/Shop/etc/crontab.xml",
+            "xml",
+            "<config><job name=\"j\" instance=\"Acme\\Shop\\Model\\Job\" method=\"\"/></config>",
+        );
+        let column = crontab.text.find("method=\"").unwrap() + "method=\"".len();
+        let items = plugin.completion(&crontab, Position::new(0, column as u32), None);
+        let names: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(names, ["run"]);
+    }
+
+    #[test]
+    fn method_missing_on_the_interface_opens_the_preference() {
+        let mock = workspace();
+        mock.add_file(
+            "app/code/Acme/Shop/etc/frontend/di.xml",
+            "<config><preference for=\"Acme\\Shop\\Model\\Request\" type=\"Acme\\Shop\\Model\\Http\"/></config>",
+        );
+        mock.add_file(
+            "app/code/Acme/Shop/Model/Request.php",
+            "<?php\nnamespace Acme\\Shop\\Model;\ninterface Request\n{\n    public function getParam($key);\n}\n",
+        );
+        mock.add_file(
+            "app/code/Acme/Shop/Model/Http.php",
+            "<?php\nnamespace Acme\\Shop\\Model;\nclass Http implements Request\n{\n    public function getParam($key) {}\n    public function getRouteName() {}\n}\n",
+        );
+        let mut plugin = indexed(&mock);
+        let doc = document(
+            "/project/app/code/Acme/Shop/Model/Front.php",
+            "php",
+            "<?php\nnamespace Acme\\Shop\\Model;\nclass Front\n{\n    function run(Request $request) {\n        $x = 'a_' . $request->getRouteName();\n        $request->getParam(1);\n        $this->request->getRouteName();\n    }\n}\n",
+        );
+        for line in [5, 7] {
+            let column = doc.text.lines().nth(line).unwrap().find("getRoute").unwrap() + 2;
+            let found = plugin.definition(&doc, Position::new(line as u32, column as u32));
+            assert_eq!(found.len(), 1, "line {line}: {found:?}");
+            assert!(found[0].path.ends_with("Model/Http.php"), "{found:?}");
+            assert_eq!(found[0].range.start.line, 5);
+        }
+        // Declared on the interface: the PHP language server answers.
+        assert!(plugin.definition(&doc, Position::new(6, 20)).is_empty());
+    }
+
+    #[test]
     fn setup_application_classes_are_known() {
         let mock = workspace();
         mock.add_dir("vendor/magento/framework");
@@ -683,7 +829,7 @@ mod tests {
             "vendor/composer/installed.json",
             r#"{"packages":[{"name":"magento/framework","install-path":"../magento/framework","autoload":{"psr-4":{"Magento\\Framework\\":""}}}]}"#,
         );
-        let mut plugin = MagentoPlugin::default();
+        let mut plugin = indexed(&mock);
         plugin.handle_events(&[], &mock.invocation());
         let di = document(
             "/project/app/etc/di.xml",
@@ -702,7 +848,7 @@ mod tests {
             "app/code/Acme/Shop/etc/events.xml",
             "<config>\n  <event name=\"customer_logout\">\n  </event>\n</config>\n",
         );
-        let mut plugin = MagentoPlugin::default();
+        let mut plugin = indexed(&mock);
         plugin.handle_events(&[], &mock.invocation());
         let php = "<?php\n$m->dispatch('customer_logout');\n$m->dispatch(\n    'customer_logout'\n);\n$m->get('customer_logout');\n";
         let doc = document("/project/app/code/Acme/Shop/Model/Session.php", "php", php);
@@ -740,7 +886,7 @@ mod tests {
                 limit_hit: false,
             })
         });
-        let mut plugin = MagentoPlugin::default();
+        let mut plugin = indexed(&mock);
         plugin.handle_events(&[], &mock.invocation());
         let xml = "<config>\n  <event name=\"customer_logout\">\n  </event>\n</config>\n";
         let doc = document("/project/app/code/Acme/Shop/etc/events.xml", "xml", xml);
@@ -751,9 +897,9 @@ mod tests {
 
     #[test]
     fn xml_markers_point_to_classes() {
-        let _mock = workspace();
+        let mock = workspace();
         let doc = document("/project/app/code/Acme/Shop/etc/di.xml", "xml", DI);
-        let mut plugin = MagentoPlugin::default();
+        let mut plugin = indexed(&mock);
         let markers = plugin.line_markers(&doc);
         assert_eq!(markers.len(), 2, "{markers:?}");
         assert!(

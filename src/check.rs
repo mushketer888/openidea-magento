@@ -183,6 +183,43 @@ pub fn plugin_names(
     found
 }
 
+/// In events.xml: disabling an observer nobody declares for that event.
+pub fn observer_names(usages: &Usages, doc: &Document) -> Vec<Diagnostic> {
+    // Without the packages' XML their observers cannot be told from typos.
+    if !doc.path.ends_with("/events.xml") || usages.di.is_empty() {
+        return Vec::new();
+    }
+    let names = xml_names(&doc.text);
+    let has = |tag: usize, attribute: &str| {
+        names
+            .iter()
+            .any(|n| n.tag == tag && n.attribute == attribute)
+    };
+    let disabled = |tag: usize| {
+        names
+            .iter()
+            .any(|n| n.tag == tag && n.attribute == "disabled" && n.value == "true")
+    };
+    let mut event = "";
+    let mut found = Vec::new();
+    for n in names.iter().filter(|n| n.attribute == "name") {
+        if n.element == "event" {
+            event = &n.value;
+        }
+        if n.element == "observer"
+            && !has(n.tag, "instance")
+            && disabled(n.tag)
+            && !usages
+                .observer_names
+                .contains_key(&format!("{event}/{}", n.value))
+        {
+            let message = format!("No observer named {} is declared for {event}", n.value);
+            found.push(warning(&doc.text, n.at, n.value.len(), message));
+        }
+    }
+    found
+}
+
 /// Whether Magento can load both di.xml files at once: the same area, or one
 /// of them global.
 fn areas_meet(a: &str, b: &str) -> bool {

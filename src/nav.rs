@@ -1,5 +1,6 @@
 //! Go-to-declaration and gutter markers for di.xml ⇄ PHP classes.
 
+use std::collections::{BTreeMap, BTreeSet};
 use crate::index::{ancestors, read_class as read_source};
 use crate::model::{self, ModuleIndex, PluginDecl, Usages};
 use crate::text;
@@ -56,6 +57,23 @@ pub fn xml_definition(
     }
     if value.is_empty() {
         return Vec::new();
+    }
+    // `<observer name="x">`: where else the same event gets an observer `x`.
+    if doc.path.ends_with("/events.xml")
+        && doc.text[..start - 1].ends_with("name=")
+        && element_at(&doc.text, offset)
+            .is_some_and(|e| e.split_whitespace().next() == Some("<observer"))
+        && let Some(event) = doc.text[..offset]
+            .rsplit_once("<event ")
+            .and_then(|(_, rest)| attribute_in(rest, "name"))
+    {
+        return usages
+            .and_then(|u| u.observer_names.get(&format!("{event}/{value}")))
+            .into_iter()
+            .flatten()
+            .filter(|d| !(d.path == doc.path && d.line == at.line))
+            .map(|d| location(d.path.clone(), d.line))
+            .collect();
     }
     // `<module name="X"/>` (sequence, routes.xml) leads to that module.
     if element_at(&doc.text, offset).is_some_and(|e| e.starts_with("<module "))
@@ -115,6 +133,113 @@ fn method_location(
     find_method(index, doc, fqn, method)
         .map(|(path, line)| location(path, line))
         .or_else(|| class_location(index, doc, fqn))
+}
+
+/// `$request->getRouteName()` where the declared type has no such method: the
+/// method of the class di.xml prefers for that type. Declared methods are left
+/// to the PHP language server.
+fn preferred_method_locations(
+    index: &ModuleIndex,
+    usages: Option<&Usages>,
+    doc: &Document,
+    offset: usize,
+) -> Vec<Location> {
+    let Some((variable, method)) = method_call_at(&doc.text, offset) else {
+        return Vec::new();
+    };
+    let Some(declared) = declared_type(&doc.text, variable, offset) else {
+        return Vec::new();
+    };
+    let fqn = text::php_fqn(&doc.text, declared);
+    let Some(project) = host::project_of(&doc.path) else {
+        return Vec::new();
+    };
+    if read_source(index, &project, &fqn).is_none()
+        || find_method(index, doc, &fqn, method).is_some()
+    {
+        return Vec::new();
+    }
+    let classes: BTreeSet<&str> = index
+        .di
+        .iter()
+        .chain(usages.iter().flat_map(|u| &u.di))
+        .flat_map(|f| &f.preferences)
+        .filter(|p| p.from.trim_start_matches('\\') == fqn)
+        .map(|p| p.to.trim_start_matches('\\'))
+        .collect();
+    classes
+        .into_iter()
+        .filter_map(|class| find_method(index, doc, class, method))
+        .map(|(path, line)| location(path, line))
+        .collect()
+}
+
+fn identifier(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// `$x->method(` or `$this->x->method(` with the cursor on `method`: (`x`, `method`).
+fn method_call_at(text: &str, offset: usize) -> Option<(&str, &str)> {
+    let start = text[..offset].trim_end_matches(identifier).len();
+    let end = text[offset..]
+        .find(|c| !identifier(c))
+        .map_or(text.len(), |i| offset + i);
+    let method = &text[start..end];
+    if method.is_empty() || !text[end..].trim_start().starts_with('(') {
+        return None;
+    }
+    let receiver = text[..start].trim_end().strip_suffix("->")?.trim_end();
+    let before = receiver.trim_end_matches(identifier);
+    let variable = &receiver[before.len()..];
+    let own = before.ends_with('$') && variable != "this";
+    (!variable.is_empty() && (own || before.ends_with("$this->"))).then_some((variable, method))
+}
+
+/// The class written before `$variable`, the nearest one above `offset` first.
+fn declared_type<'a>(text: &'a str, variable: &str, offset: usize) -> Option<&'a str> {
+    let needle = format!("${variable}");
+    let typed: Vec<(usize, &str)> = text
+        .match_indices(&needle)
+        .filter(|(i, _)| !text[i + needle.len()..].starts_with(identifier))
+        .filter_map(|(i, _)| {
+            let before = text[..i].trim_end();
+            let name = before.trim_end_matches(|c| identifier(c) || c == '\\');
+            let class = &before[name.len()..];
+            class
+                .starts_with(|c: char| c == '\\' || c.is_ascii_uppercase())
+                .then_some((i, class))
+        })
+        .collect();
+    typed
+        .iter()
+        .rev()
+        .find(|(i, _)| *i < offset)
+        .or_else(|| typed.first())
+        .map(|(_, class)| *class)
+}
+
+/// Public methods of `fqn` and its ancestors: name → declaring class.
+pub fn public_methods(index: &ModuleIndex, doc: &Document, fqn: &str) -> BTreeMap<String, String> {
+    let mut found = BTreeMap::new();
+    let Some(project) = host::project_of(&doc.path) else {
+        return found;
+    };
+    let Some((_, source)) = read_source(index, &project, fqn) else {
+        return found;
+    };
+    let own = (fqn.to_owned(), String::new(), source.clone());
+    for (class, _, text) in std::iter::once(own).chain(ancestors(index, &project, &source)) {
+        let lines: Vec<&str> = text.lines().collect();
+        for (name, line) in text::php_methods(&text) {
+            let public = lines.get(line as usize).is_some_and(|l| {
+                !l.contains("private ") && !l.contains("protected ")
+            });
+            if public && !name.starts_with("__") {
+                found.entry(name).or_insert_with(|| class.clone());
+            }
+        }
+    }
+    found
 }
 
 /// Where di.xml declares the virtual type `name`, empty if it is not one.
@@ -259,6 +384,10 @@ pub fn php_definition(
     let templates = template_locations(index, doc, offset);
     if !templates.is_empty() {
         return templates;
+    }
+    let implemented = preferred_method_locations(index, usages, doc, offset);
+    if !implemented.is_empty() {
+        return implemented;
     }
     let Some((name, start, _)) = text::xml_string_at(&doc.text, offset) else {
         return Vec::new();

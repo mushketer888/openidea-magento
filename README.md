@@ -11,8 +11,10 @@ Magento 2 / Adobe Commerce / Mage-OS development support for [OpenIDEA](https://
 - **Module index** — reads `app/code/*/*/etc/module.xml` (module name from
   `<module name="…"/>`) and `vendor/composer/installed.json` (PSR-4 prefixes,
   longest prefix wins). Every PHP class name resolves to its file: `app/code`
-  first, then the owning Composer package. The index is cached in plugin storage
-  and rebuilt on demand with **Magento: Reload Module Index**.
+  first, then the owning Composer package. The index is built when a file is
+  opened or focused, cached per project in plugin storage and rebuilt on demand
+  with **Magento: Reload Module Index**. All projects share 64 MiB: when it is
+  full, the indexes of other projects are removed and you are told so.
 - **Go to declaration from `di.xml`** (`definition` provider, language `xml`):
   - `<preference for="…" type="Vendor\Module\…"/>` — clicking the `type` (or
     `for`) value opens the class file at its `class` line.
@@ -31,8 +33,11 @@ Magento 2 / Adobe Commerce / Mage-OS development support for [OpenIDEA](https://
   served by `webapi.xml` has a gutter icon leading to its route.
 - **More clicks in XML** — `…Factory` and `…\Proxy` open the class they are
   generated from; class names between tags (`xsi:type="object"`,
-  `source_model`) open too; a virtual type name opens its `<virtualType>`; `<module name="…"/>` opens that module's
-  `module.xml`.
+  `source_model`) open too; a virtual type name opens its `<virtualType>`;
+  `<observer name="…">` opens the other declarations of that observer;
+  `<module name="…"/>` opens that module's `module.xml`.
+- **Methods behind a preference** — `$request->getRouteName()` where the
+  interface has no such method opens it in the class `di.xml` prefers.
 - **Templates** — `Vendor_Module::path.phtml` in XML or PHP opens the module's
   template file. Theme overrides are not followed.
 - **Bidirectional gutter markers** (`line-markers` provider):
@@ -82,6 +87,8 @@ Index** button):
 
 - Event names inside `<event name="…">` of `events.xml`.
 - A warning on `cacheable="false"` in any layout file.
+- Public method names inside `method="…"` next to a `class=` or `instance=`.
+- A warning when `events.xml` disables an observer nobody declares.
 - A warning when `di.xml` disables a plugin nobody declares, or reuses a plugin
   name another file gave the same type.
 - A warning on a class or virtual type that does not exist (`di.xml`,
@@ -98,8 +105,8 @@ Index** button):
 ## Capabilities
 
 - `project.read` — read project files and list them.
-- `storage` — cache the module index and the XML class usages.
-- `events` — build those usages when a file is opened or focused.
+- `storage` — cache the module index and the XML class usages, per project.
+- `events` — build both when a file is opened or focused.
 
 No network, no processes, no file writes.
 
@@ -122,6 +129,17 @@ openidea-plugin pack . --key publisher.key --publisher <publisher>
 ```
 
 ## 📝 Changelog
+
+### 0.2.0
+
+- 👂 `<observer name>` opens the other declarations of that observer, with a
+  warning for disabling an unknown one.
+- ⏰ Method name completion inside `method="…"`.
+- 🔀 `$request->getRouteName()` opens the method in the class `di.xml` prefers.
+- 🗂️ Each project keeps its own index: Magento projects no longer overwrite
+  each other, and other projects cannot remove it.
+- 💥 Fixed: the plugin could time out and stop right after a project opened.
+- 🔔 A notification when index storage is full.
 
 ### 0.1.2
 
