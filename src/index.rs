@@ -11,10 +11,12 @@ pub const MODULE_GLOB: &str = "app/code/*/*/etc/module.xml";
 const FILE_LIMIT: u32 = 4000;
 const USAGES_KEY: &str = "magento.usages";
 /// XML that names classes or events: (project's own, Composer packages').
-const USAGE_GLOBS: [(&str, &str); 3] = [
+const USAGE_GLOBS: [(&str, &str); 5] = [
     ("app/**/layout/*.xml", "vendor/**/layout/*.xml"),
     ("app/**/etc/**/di.xml", "vendor/**/etc/**/di.xml"),
     ("app/**/etc/**/events.xml", "vendor/**/etc/**/events.xml"),
+    ("app/**/etc/**/webapi.xml", "vendor/**/etc/**/webapi.xml"),
+    ("app/**/page_layout/*.xml", "vendor/**/page_layout/*.xml"),
 ];
 
 /// The stored class usages of the project at `root`, if they were built.
@@ -25,9 +27,11 @@ pub fn usages(root: &str) -> Option<Usages> {
         .filter(|u| u.root == root)
 }
 
-/// Reads every layout, di.xml and events.xml file and finds the event dispatches. Far too slow for a provider call: run it
+/// Reads the layout, di.xml, events.xml and webapi.xml files and finds the event
+/// dispatches. Far too slow for a provider call: run it
 /// from a command or an event. `None` outside a Magento root or when cancelled.
-pub fn build_usages(project: &host::Project, root: &str) -> Option<Usages> {
+pub fn build_usages(project: &host::Project, index: &ModuleIndex) -> Option<Usages> {
+    let root = index.root.as_str();
     if !model::is_magento_root(|rel| project.exists(rel).unwrap_or(false)) {
         return None;
     }
@@ -53,14 +57,90 @@ pub fn build_usages(project: &host::Project, root: &str) -> Option<Usages> {
         }
         if let Ok(xml) = project.read_file(path) {
             model::collect_usages(&mut usages, path, &xml);
+            // `app/` di.xml is already in the module index.
+            if path.contains("/vendor/") && path.ends_with("/di.xml") {
+                let (preferences, plugins) = model::parse_di(&xml);
+                if !preferences.is_empty() || !plugins.is_empty() {
+                    usages.di.push(DiFile {
+                        path: path.clone(),
+                        preferences,
+                        plugins,
+                    });
+                }
+            }
         }
     }
     task.report(files.len() as u32, None, Some("event dispatches"));
     collect_dispatches(&mut usages, project, vendor);
+    task.report(files.len() as u32, None, Some("plugin targets"));
+    collect_heirs(&mut usages, project, index);
     if let Ok(json) = serde_json::to_string(&usages) {
         let _ = host::storage::set(USAGES_KEY, &json);
     }
     Some(usages)
+}
+
+/// Source of the class `fqn`: its path and text.
+pub fn read_class(
+    index: &ModuleIndex,
+    project: &host::Project,
+    fqn: &str,
+) -> Option<(String, String)> {
+    model::class_candidates(index, fqn)
+        .into_iter()
+        .find_map(|path| {
+            let text = project.read_file(&path).ok()?;
+            Some((path, text))
+        })
+}
+
+/// Parent classes and interfaces of `text`, nearest first, with their sources.
+// ponytail: stops after 20 types.
+pub fn ancestors(
+    index: &ModuleIndex,
+    project: &host::Project,
+    text: &str,
+) -> Vec<(String, String, String)> {
+    let mut queue = text::php_parents(text);
+    let mut found = Vec::new();
+    let mut next = 0;
+    while next < queue.len() && next < 20 {
+        let fqn = queue[next].clone();
+        next += 1;
+        let Some((path, text)) = read_class(index, project, &fqn) else {
+            continue;
+        };
+        for parent in text::php_parents(&text) {
+            if !queue.contains(&parent) {
+                queue.push(parent);
+            }
+        }
+        found.push((fqn, path, text));
+    }
+    found
+}
+
+/// Which classes each plugin target inherits from, so a parent's file can show
+/// the plugins of its children.
+fn collect_heirs(usages: &mut Usages, project: &host::Project, index: &ModuleIndex) {
+    let targets: std::collections::BTreeSet<String> = index
+        .di
+        .iter()
+        .chain(&usages.di)
+        .flat_map(|file| file.plugins.iter().map(|p| p.target.clone()))
+        .collect();
+    for target in targets {
+        let Some((_, text)) = read_class(index, project, &target) else {
+            continue;
+        };
+        for (ancestor, _, _) in ancestors(index, project, &text) {
+            usages
+                .heirs
+                .entry(ancestor)
+                .or_default()
+                .push(target.clone());
+        }
+    }
 }
 
 /// The project index: from storage when it is current, else a fresh scan (stored for later calls).

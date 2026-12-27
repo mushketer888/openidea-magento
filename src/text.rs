@@ -59,6 +59,17 @@ pub fn xml_string_at(text: &str, offset: usize) -> Option<(String, usize, usize)
     }
 }
 
+/// The `Vendor_Module::path/to.phtml`-like run of characters around `offset`:
+/// works in attributes, element text and PHP strings alike.
+pub fn path_token_at(text: &str, offset: usize) -> &str {
+    let part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '.' | '/' | '-');
+    let start = text[..offset]
+        .rfind(|c| !part(c))
+        .map_or(0, |i| i + text[i..].chars().next().map_or(1, char::len_utf8));
+    let end = text[offset..].find(|c| !part(c)).map_or(text.len(), |i| offset + i);
+    &text[start..end]
+}
+
 /// PHP methods declared in a class body: `(name, 0-based line)`.
 pub fn php_methods(text: &str) -> Vec<(String, u32)> {
     let mut out = Vec::new();
@@ -89,6 +100,72 @@ pub fn php_methods(text: &str) -> Vec<(String, u32)> {
     out
 }
 
+/// FQNs that the file's class or interface `extends` and `implements`.
+pub fn php_parents(text: &str) -> Vec<String> {
+    let mut header = String::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if !header.is_empty()
+            || ["class ", "abstract class ", "final class ", "interface "]
+                .iter()
+                .any(|kw| line.starts_with(kw))
+        {
+            header.push_str(line);
+            header.push(' ');
+        }
+        if header.contains('{') {
+            break;
+        }
+    }
+    let header = header.split('{').next().unwrap_or_default();
+    let mut parents = Vec::new();
+    let mut listed = false;
+    for word in header.split([' ', ',']).filter(|w| !w.is_empty()) {
+        match word {
+            "extends" | "implements" => listed = true,
+            _ if listed => parents.push(php_fqn(text, word)),
+            _ => {}
+        }
+    }
+    parents
+}
+
+/// `name` as written in `text`, resolved through its `use` lines and namespace.
+pub fn php_fqn(text: &str, name: &str) -> String {
+    if let Some(absolute) = name.strip_prefix('\\') {
+        return absolute.to_owned();
+    }
+    let mut namespace = "";
+    let (head, tail) = name.split_once('\\').map_or((name, None), |(h, t)| (h, Some(t)));
+    for raw in text.lines() {
+        let line = raw.trim();
+        if let Some(rest) = line.strip_prefix("namespace ") {
+            namespace = rest.trim_end_matches(';').trim();
+        } else if let Some(rest) = line.strip_prefix("use ") {
+            // ponytail: grouped `use A\{B, C}` imports are not expanded.
+            let rest = rest.trim_end_matches(';');
+            let (fqn, alias) = rest.split_once(" as ").unwrap_or((rest, ""));
+            let fqn = fqn.trim().trim_start_matches('\\');
+            let short = if alias.is_empty() {
+                fqn.rsplit('\\').next().unwrap_or(fqn)
+            } else {
+                alias.trim()
+            };
+            if short == head {
+                return match tail {
+                    Some(tail) => format!("{fqn}\\{tail}"),
+                    None => fqn.to_owned(),
+                };
+            }
+        }
+    }
+    if namespace.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{namespace}\\{name}")
+    }
+}
+
 /// Line of the `class X` (or `interface X`/`trait X`) declaration.
 pub fn php_type_line(text: &str, short_name: &str) -> Option<u32> {
     for (line, raw) in text.lines().enumerate() {
@@ -111,6 +188,15 @@ pub fn php_type_line(text: &str, short_name: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parents_resolve_through_imports_and_namespace() {
+        let php = "<?php\nnamespace A\\B;\nuse X\\Y as Z;\nuse X\\Api\\SaveInterface;\n\nclass C extends Z\n    implements SaveInterface, Local, \\Q\\R\n{\n";
+        assert_eq!(
+            php_parents(php),
+            ["X\\Y", "X\\Api\\SaveInterface", "A\\B\\Local", "Q\\R"]
+        );
+    }
 
     #[test]
     fn lines_and_columns() {

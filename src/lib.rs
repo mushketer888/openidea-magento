@@ -1,14 +1,18 @@
 //! Magento 2 for OpenIDEA: project detection, module index, and
 //! click-to-navigate between PHP classes and di.xml.
 
+mod check;
 mod index;
 mod model;
 mod nav;
 mod text;
 
-use openidea_plugin::providers::{Document, LineMarker, Providers};
+use openidea_plugin::diagnostics::DiagnosticsProvider;
+use openidea_plugin::providers::{
+    CompletionItem, CompletionKind, Document, LineMarker, Providers,
+};
 use openidea_plugin::{Context, Error, Event, EventKind, Invocation, Plugin, host, register_plugin};
-use openidea_plugin::{Location, Position};
+use openidea_plugin::{Diagnostic, Location, Position, Range};
 
 #[derive(Default)]
 pub struct MagentoPlugin {
@@ -34,7 +38,10 @@ impl Plugin for MagentoPlugin {
             return;
         };
         if self.usages.as_ref().is_none_or(|u| u.root != root) {
-            self.usages = index::usages(&root).or_else(|| index::build_usages(&project, &root));
+            self.usages = index::usages(&root).or_else(|| {
+                let index = index::cached(&project, &root)?;
+                index::build_usages(&project, &index)
+            });
         }
     }
 
@@ -51,7 +58,7 @@ impl Plugin for MagentoPlugin {
                     .ok_or_else(|| Error::Failed("open a Magento project first".into()))?;
                 let root = project.root()?;
                 let index = index::reload(&project, &root);
-                self.usages = index::build_usages(&project, &root);
+                self.usages = index::build_usages(&project, &index);
                 let mut report = format!(
                     "Magento index: {} modules, {} di.xml files, {} classes used in XML, {} events",
                     index.modules.len(),
@@ -82,6 +89,50 @@ impl Plugin for MagentoPlugin {
 }
 
 impl Providers for MagentoPlugin {
+    /// Event names inside `<event name="…">` of an events.xml.
+    fn completion(
+        &mut self,
+        doc: &Document,
+        at: Position,
+        _trigger: Option<&str>,
+    ) -> Vec<CompletionItem> {
+        if !doc.path.ends_with("/events.xml") {
+            return Vec::new();
+        }
+        let before = &doc.text[..text::offset_of(&doc.text, at.line, at.character)];
+        let tag = &before[before.rfind('<').unwrap_or(0)..];
+        let Some(typed) = tag
+            .starts_with("<event ")
+            .then(|| tag.rsplit_once("name=\""))
+            .flatten()
+            .map(|(_, typed)| typed)
+            .filter(|typed| !typed.contains('"'))
+        else {
+            return Vec::new();
+        };
+        let start = Position::new(at.line, at.character.saturating_sub(typed.len() as u32));
+        let Some(root) = self.index(doc).map(|i| i.root) else {
+            return Vec::new();
+        };
+        let Some(usages) = self.usages(&root) else {
+            return Vec::new();
+        };
+        let names: std::collections::BTreeSet<&String> =
+            usages.events.keys().chain(usages.observers.keys()).collect();
+        names
+            .into_iter()
+            .map(|name| {
+                let mut item = CompletionItem::new(name, CompletionKind::Value);
+                item.replace = Some(Range::new(start, at));
+                item.detail = usages
+                    .events
+                    .get(name)
+                    .map(|calls| format!("dispatched in {} places", calls.len()));
+                item
+            })
+            .collect()
+    }
+
     fn definition(&mut self, doc: &Document, at: Position) -> Vec<Location> {
         let Some(index) = self.index(doc) else {
             return Vec::new();
@@ -89,7 +140,7 @@ impl Providers for MagentoPlugin {
         let usages = self.usages(&index.root);
         match doc.language.as_str() {
             "xml" => nav::xml_definition(&index, usages, doc, at),
-            "php" => nav::php_definition(usages, doc, at),
+            "php" => nav::php_definition(&index, usages, doc, at),
             _ => Vec::new(),
         }
     }
@@ -103,6 +154,21 @@ impl Providers for MagentoPlugin {
             "php" => nav::php_markers(&index, self.usages(&index.root), doc),
             _ => Vec::new(),
         }
+    }
+}
+
+impl DiagnosticsProvider for MagentoPlugin {
+    fn diagnostics(&mut self, doc: &Document) -> Vec<Diagnostic> {
+        let mut found = check::uncacheable(doc);
+        found.extend(check::module_name(doc));
+        if doc.path.ends_with(".xml")
+            && let Some(project) = host::project_of(&doc.path)
+            && let Some(index) = self.index(doc)
+            && let Some(usages) = self.usages(&index.root)
+        {
+            found.extend(check::unknown_classes(&project, &index, usages, doc));
+        }
+        found
     }
 }
 
@@ -123,7 +189,7 @@ impl MagentoPlugin {
     }
 }
 
-register_plugin!(MagentoPlugin, providers);
+register_plugin!(MagentoPlugin, providers, diagnostics);
 
 #[cfg(test)]
 mod tests {
@@ -297,6 +363,211 @@ mod tests {
         let di = "/project/app/code/Acme/Shop/etc/di.xml";
         let preferences = targets.iter().filter(|t| **t == (di.to_string(), 2)).count();
         assert_eq!(preferences, 1, "no duplicate entry: {targets:?}");
+    }
+
+    #[test]
+    fn template_reference_opens_the_module_template() {
+        let mock = workspace();
+        mock.add_file("app/code/Acme/Shop/view/frontend/templates/a/link.phtml", "<p>");
+        let mut plugin = MagentoPlugin::default();
+        let xml = "<block template=\"Acme_Shop::a/link.phtml\"/>\n<argument xsi:type=\"string\">Acme_Shop::a/link.phtml</argument>\n";
+        let layout = document(
+            "/project/app/code/Acme/Shop/view/frontend/layout/default.xml",
+            "xml",
+            xml,
+        );
+        let php = document(
+            "/project/app/code/Acme/Shop/Model/Product.php",
+            "php",
+            "<?php\n$t = 'Acme_Shop::a/link.phtml';\n",
+        );
+        for (doc, at) in [
+            (&layout, Position::new(0, 30)),
+            (&layout, Position::new(1, 40)),
+            (&php, Position::new(1, 10)),
+        ] {
+            let found = plugin.definition(doc, at);
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(found[0].path.ends_with("view/frontend/templates/a/link.phtml"));
+        }
+    }
+
+    #[test]
+    fn xml_method_attribute_opens_the_method() {
+        let _mock = workspace();
+        let mut plugin = MagentoPlugin::default();
+        let xml = "<route>\n  <service class=\"Acme\\Shop\\Model\\Product\"\n    method=\"execute\"/>\n</route>\n";
+        let doc = document("/project/app/code/Acme/Shop/etc/webapi.xml", "xml", xml);
+        let found = plugin.definition(&doc, Position::new(2, 14));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].range.start.line, 3);
+    }
+
+    /// `Child extends Base`, a package plugin on `Child`, a Web API route and a layout.
+    fn inheritance() -> MockHost {
+        let mock = workspace();
+        mock.add_file(
+            "/project/app/code/Acme/Shop/Model/Base.php",
+            "<?php\nnamespace Acme\\Shop\\Model;\nclass Base {\n    public function save() {}\n    public function load() {}\n}\n",
+        );
+        mock.add_file(
+            "/project/app/code/Acme/Shop/Model/Child.php",
+            "<?php\nnamespace Acme\\Shop\\Model;\nclass Child extends Base\n{\n}\n",
+        );
+        mock.add_file(
+            "/project/app/code/Acme/Shop/Plugin/ChildPlugin.php",
+            "<?php\nnamespace Acme\\Shop\\Plugin;\nclass ChildPlugin {\n    public function beforeSave($subject) {}\n}\n",
+        );
+        mock.add_file(
+            "vendor/m/a/etc/di.xml",
+            "<config>\n  <type name=\"Acme\\Shop\\Model\\Child\">\n    <plugin name=\"p\" type=\"Acme\\Shop\\Plugin\\ChildPlugin\"/>\n  </type>\n</config>\n",
+        );
+        mock.add_file(
+            "vendor/m/a/etc/webapi.xml",
+            "<routes>\n  <service class=\"Acme\\Shop\\Model\\Base\" method=\"load\"/>\n</routes>\n",
+        );
+        mock.add_file(
+            "vendor/m/a/view/frontend/layout/page.xml",
+            "<page>\n  <block name=\"a.block\"/>\n</page>\n",
+        );
+        mock.add_file(
+            "vendor/m/a/view/adminhtml/layout/page.xml",
+            "<page>\n  <block name=\"a.block\"/>\n</page>\n",
+        );
+        mock.on_search(|_, _| {
+            Ok(TextSearch {
+                matches: Vec::new(),
+                limit_hit: false,
+            })
+        });
+        mock
+    }
+
+    #[test]
+    fn inherited_methods_link_plugins_both_ways() {
+        let mock = inheritance();
+        let mut plugin = MagentoPlugin::default();
+        plugin.handle_events(&[], &mock.invocation());
+        let handler = document(
+            "/project/app/code/Acme/Shop/Plugin/ChildPlugin.php",
+            "php",
+            "<?php\nnamespace Acme\\Shop\\Plugin;\nclass ChildPlugin {\n    public function beforeSave($subject) {}\n}\n",
+        );
+        let markers = plugin.line_markers(&handler);
+        let target = markers
+            .iter()
+            .find(|m| m.line == 3)
+            .and_then(|m| m.target.as_ref())
+            .unwrap_or_else(|| panic!("{markers:?}"));
+        assert!(target.path.ends_with("Model/Base.php"));
+        assert_eq!(target.range.start.line, 3);
+
+        let base = document(
+            "/project/app/code/Acme/Shop/Model/Base.php",
+            "php",
+            "<?php\nnamespace Acme\\Shop\\Model;\nclass Base {\n    public function save() {}\n    public function load() {}\n}\n",
+        );
+        let markers = plugin.line_markers(&base);
+        let path_on = |line| {
+            markers
+                .iter()
+                .filter(|m| m.line == line)
+                .map(|m| m.target.as_ref().unwrap().path.clone())
+                .collect::<Vec<_>>()
+        };
+        assert!(path_on(3)[0].ends_with("Plugin/ChildPlugin.php"), "{markers:?}");
+        assert!(path_on(4)[0].ends_with("etc/webapi.xml"), "{markers:?}");
+    }
+
+    #[test]
+    fn layout_references_open_declarations_of_the_same_area() {
+        let mock = inheritance();
+        let mut plugin = MagentoPlugin::default();
+        plugin.handle_events(&[], &mock.invocation());
+        let doc = document(
+            "/project/app/code/Acme/Shop/view/frontend/layout/x.xml",
+            "xml",
+            "<page>\n  <update handle=\"page\"/>\n  <referenceBlock name=\"a.block\"/>\n</page>\n",
+        );
+        for (line, column) in [(1, 18), (2, 26)] {
+            let found = plugin.definition(&doc, Position::new(line, column));
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(found[0].path.ends_with("frontend/layout/page.xml"));
+        }
+    }
+
+    #[test]
+    fn event_names_complete_and_uncacheable_layout_warns() {
+        let mock = inheritance();
+        mock.add_file(
+            "app/code/Acme/Shop/etc/events.xml",
+            "<config>\n  <event name=\"customer_logout\"/>\n</config>\n",
+        );
+        let mut plugin = MagentoPlugin::default();
+        plugin.handle_events(&[], &mock.invocation());
+        let events = document(
+            "/project/app/code/Acme/Shop/etc/frontend/events.xml",
+            "xml",
+            "<config>\n  <event name=\"cus\">\n</config>\n",
+        );
+        let items = plugin.completion(&events, Position::new(1, 18), None);
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(items[0].label, "customer_logout");
+        assert_eq!(items[0].replace.unwrap().start.character, 15);
+        assert!(plugin.completion(&events, Position::new(0, 8), None).is_empty());
+
+        let layout = document(
+            "/project/app/code/Acme/Shop/view/frontend/layout/x.xml",
+            "xml",
+            "<page>\n  <block name=\"a\" cacheable=\"false\"/>\n</page>\n",
+        );
+        let found = plugin.diagnostics(&layout);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].range.start.line, 1);
+    }
+
+    #[test]
+    fn missing_classes_and_wrong_module_names_warn() {
+        let mock = workspace();
+        let mut plugin = MagentoPlugin::default();
+        plugin.handle_events(&[], &mock.invocation());
+        let di = document(
+            "/project/app/code/Acme/Shop/etc/di.xml",
+            "xml",
+            r#"<config>
+  <!-- <preference for="Acme\Shop\Gone" type="Acme\Shop\Gone"/> -->
+  <preference for="Acme\Shop\Model\Product" type="Acme\Shop\Model\Nope"/>
+  <virtualType name="Acme\Shop\Virtual" type="Acme\Shop\Model\ProductFactory"/>
+  <type name="Acme\Shop\Virtual">
+    <arguments>
+      <argument name="a" xsi:type="object">Acme\Sohp\Model\Product</argument>
+      <argument name="b" xsi:type="object">Other\Lib\Thing</argument>
+    </arguments>
+  </type>
+</config>
+"#,
+        );
+        let found: Vec<String> = plugin.diagnostics(&di).into_iter().map(|d| d.message).collect();
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found[0].contains("Model\\Nope") && found[1].contains("Sohp"), "{found:?}");
+
+        for (path, language, text) in [
+            (
+                "/project/app/code/Acme/Shop/etc/module.xml",
+                "xml",
+                "<config>\n <module name=\"Acme_Shp\">\n  <sequence><module name=\"Magento_Store\"/></sequence>\n </module>\n</config>\n",
+            ),
+            (
+                "/project/app/code/Acme/Shop/registration.php",
+                "php",
+                "<?php\nComponentRegistrar::register(ComponentRegistrar::MODULE, 'Acme_Shp', __DIR__);\n",
+            ),
+        ] {
+            let found = plugin.diagnostics(&document(path, language, text));
+            assert_eq!(found.len(), 1, "{path}");
+            assert!(found[0].message.contains("Acme_Shop"));
+            assert_eq!(found[0].range.start.line, 1);
+        }
     }
 
     #[test]

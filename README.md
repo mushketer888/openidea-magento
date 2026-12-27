@@ -21,6 +21,16 @@ Magento 2 / Adobe Commerce / Mage-OS development support for [OpenIDEA](https://
     trigger it (names built at run time are not found).
   - In PHP, the event name in `dispatch('<name>'` opens the `events.xml`
     declarations subscribing to it.
+  - `method="…"` next to `class=` or `instance=` (`webapi.xml`, `crontab.xml`,
+    observers) — opens that method.
+- **Layout** — `referenceBlock`, `referenceContainer` and `move` names open the
+  block or container declarations; `<update handle="…">` opens the layout files
+  of that name.
+- **Inheritance, packages and Web API** — plugin icons also follow parent
+  classes and interfaces, include plugins declared in `vendor/`, and a method
+  served by `webapi.xml` has a gutter icon leading to its route.
+- **Templates** — `Vendor_Module::path.phtml` in XML or PHP opens the module's
+  template file. Theme overrides are not followed.
 - **Bidirectional gutter markers** (`line-markers` provider):
   - In a PHP class — the class line points to the `di.xml` declarations that
     name it (`preference`, `type`) and to the plugin classes of the type; each
@@ -64,6 +74,15 @@ Index** button):
 | `markerPhp` | `true` | Gutter markers in PHP classes |
 | `markerXml` | `true` | Gutter markers in `di.xml` |
 
+## Completion and warnings
+
+- Event names inside `<event name="…">` of `events.xml`.
+- A warning on `cacheable="false"` in any layout file.
+- A warning on a class or virtual type that does not exist (`di.xml`,
+  `events.xml`, `webapi.xml`, `crontab.xml`, layout `<block class>`).
+- A warning when `module.xml` or `registration.php` of an `app/code` module
+  does not name it after its directory.
+
 ## Commands
 
 - `Magento: Reload Module Index` (`mushketer888.magento.reload-index`) —
@@ -79,9 +98,8 @@ No network, no processes, no file writes.
 
 ## Limitations
 
-- The reverse (PHP → `di.xml`) index scans `app/code/**/etc/**/di.xml` only;
-  `vendor/` di.xml files are not indexed (vendor classes still resolve for
-  forward navigation through `installed.json`).
+- A plugin on a class is also shown on its parent's method, even when the class
+  overrides that method.
 - Plugin method names are resolved by scanning `function` declarations in the
   plugin class (no PHP parser); unconventional formatting may be missed.
 - No `urn:magento:…` XSD validation (the XML language server owns schema checks).

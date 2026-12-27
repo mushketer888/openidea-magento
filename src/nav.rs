@@ -1,5 +1,6 @@
 //! Go-to-declaration and gutter markers for di.xml ⇄ PHP classes.
 
+use crate::index::{ancestors, read_class as read_source};
 use crate::model::{self, ModuleIndex, PluginDecl, Usages};
 use crate::text;
 use openidea_plugin::host;
@@ -20,10 +21,25 @@ pub fn xml_definition(
     at: Position,
 ) -> Vec<Location> {
     let offset = text::offset_of(&doc.text, at.line, at.character);
-    let Some((value, _, _)) = text::xml_string_at(&doc.text, offset) else {
+    let templates = template_locations(index, doc, offset);
+    if !templates.is_empty() {
+        return templates;
+    }
+    let Some((value, start, _)) = text::xml_string_at(&doc.text, offset) else {
         return Vec::new();
     };
     let value = value.trim().to_owned();
+    if let Some(usages) = usages {
+        let layout = layout_locations(usages, doc, offset, start, &value);
+        if !layout.is_empty() {
+            return layout;
+        }
+    }
+    if doc.text[..start - 1].ends_with("method=") {
+        return method_location(index, doc, offset, &value)
+            .into_iter()
+            .collect();
+    }
     if value.is_empty() {
         return Vec::new();
     }
@@ -52,9 +68,146 @@ pub fn xml_definition(
     Vec::new()
 }
 
-/// The event name in `dispatch('…')`: every events.xml subscribing to it.
-pub fn php_definition(usages: Option<&Usages>, doc: &Document, at: Position) -> Vec<Location> {
+/// `method="…"` of an element naming its class in `class=` or `instance=`
+/// (webapi.xml, crontab.xml, events.xml): the method, else the class.
+fn method_location(
+    index: &ModuleIndex,
+    doc: &Document,
+    offset: usize,
+    method: &str,
+) -> Option<Location> {
+    let element = element_at(&doc.text, offset)?;
+    let fqn = attribute_in(element, "class").or_else(|| attribute_in(element, "instance"))?;
+    let fqn = fqn.trim_start_matches('\\');
+    find_method(index, doc, fqn, method)
+        .map(|(path, line)| location(path, line))
+        .or_else(|| class_location(index, doc, fqn))
+}
+
+/// The tag around `offset`, from its `<` to the `>`.
+fn element_at(text: &str, offset: usize) -> Option<&str> {
+    let start = text[..offset].rfind('<')?;
+    let end = text[offset..].find('>').map_or(text.len(), |i| offset + i);
+    Some(&text[start..end])
+}
+
+/// Where `fqn`, or the nearest class it inherits from, declares `method`.
+fn find_method(
+    index: &ModuleIndex,
+    doc: &Document,
+    fqn: &str,
+    method: &str,
+) -> Option<(String, u32)> {
+    let project = host::project_of(&doc.path)?;
+    let declared = |path: String, text: &str| {
+        text::php_methods(text)
+            .into_iter()
+            .find(|(name, _)| name == method)
+            .map(|(_, line)| (path, line))
+    };
+    let (path, text) = read_source(index, &project, fqn)?;
+    declared(path, &text).or_else(|| {
+        ancestors(index, &project, &text)
+            .into_iter()
+            .find_map(|(_, path, text)| declared(path, &text))
+    })
+}
+
+/// In layout XML: `referenceBlock` / `referenceContainer` (and `move`) names lead
+/// to the declarations, `<update handle>` to the layout files of that name.
+fn layout_locations(
+    usages: &Usages,
+    doc: &Document,
+    offset: usize,
+    start: usize,
+    value: &str,
+) -> Vec<Location> {
+    let Some(element) = element_at(&doc.text, offset) else {
+        return Vec::new();
+    };
+    let attribute = &doc.text[..start - 1];
+    // The other area's declarations are never the target.
+    let other = if doc.path.contains("/frontend") {
+        "/adminhtml"
+    } else if doc.path.contains("/adminhtml") {
+        "/frontend"
+    } else {
+        "\0"
+    };
+    let reference = (element.starts_with("<referenceBlock")
+        || element.starts_with("<referenceContainer"))
+        && attribute.ends_with("name=")
+        || element.starts_with("<move")
+            && (attribute.ends_with("element=") || attribute.ends_with("destination="));
+    if reference {
+        return usages
+            .blocks
+            .get(value)
+            .into_iter()
+            .flatten()
+            .filter(|d| !d.path.contains(other))
+            .map(|d| location(d.path.clone(), d.line))
+            .collect();
+    }
+    if element.starts_with("<update") && attribute.ends_with("handle=") {
+        return usages
+            .handles
+            .get(value)
+            .into_iter()
+            .flatten()
+            .filter(|path| !path.contains(other))
+            .map(|path| location(path.clone(), 0))
+            .collect();
+    }
+    Vec::new()
+}
+
+/// `Vendor_Module::path.phtml`: the module's template in the area of `doc`, or
+/// in every area when `doc` belongs to none.
+// ponytail: theme overrides in app/design and module-less `template="a.phtml"`
+// are not resolved.
+fn template_locations(index: &ModuleIndex, doc: &Document, offset: usize) -> Vec<Location> {
+    let token = text::path_token_at(&doc.text, offset);
+    let Some((module, file)) = token.split_once("::").filter(|(_, f)| f.ends_with(".phtml"))
+    else {
+        return Vec::new();
+    };
+    let Some(project) = host::project_of(&doc.path) else {
+        return Vec::new();
+    };
+    let areas = ["frontend", "adminhtml"];
+    let own = areas.into_iter().find(|area| {
+        doc.path.contains(&format!("/view/{area}/")) || doc.path.contains(&format!("/design/{area}/"))
+    });
+    let areas = match own {
+        Some(area) => vec![area, "base"],
+        None => vec!["frontend", "adminhtml", "base"],
+    };
+    let mut found = Vec::new();
+    for dir in model::module_dirs(index, module) {
+        for area in &areas {
+            let path = format!("{dir}/view/{area}/templates/{file}");
+            if project.exists(&path).unwrap_or(false) {
+                found.push(location(path, 0));
+            }
+        }
+    }
+    found
+}
+
+/// In PHP: a `Vendor_Module::x.phtml` template, or the event name in
+/// `dispatch('…')`, which leads to every events.xml subscribing to it.
+pub fn php_definition(
+    index: &ModuleIndex,
+    usages: Option<&Usages>,
+    doc: &Document,
+    at: Position,
+) -> Vec<Location> {
     let offset = text::offset_of(&doc.text, at.line, at.character);
+    let templates = template_locations(index, doc, offset);
+    if !templates.is_empty() {
+        return templates;
+    }
     let Some((name, start, _)) = text::xml_string_at(&doc.text, offset) else {
         return Vec::new();
     };
@@ -79,13 +232,7 @@ pub fn class_location(index: &ModuleIndex, doc: &Document, fqn: &str) -> Option<
 }
 
 fn read_class(index: &ModuleIndex, doc: &Document, fqn: &str) -> Option<(String, String)> {
-    let project = host::project_of(&doc.path)?;
-    for candidate in model::class_candidates(index, fqn) {
-        if let Ok(text) = project.read_file(&candidate) {
-            return Some((candidate, text));
-        }
-    }
-    None
+    read_source(index, &host::project_of(&doc.path)?, fqn)
 }
 
 fn location(path: String, line: u32) -> Location {
@@ -152,7 +299,12 @@ pub fn php_markers(
     // Plugins target configuration type names: the class itself, plus any type it is
     // a preference *of* (interceptors of the original type still apply to it).
     let mut effective: Vec<&str> = vec![fqn.as_str()];
-    for file in &index.di {
+    let di: Vec<&model::DiFile> = index
+        .di
+        .iter()
+        .chain(usages.into_iter().flat_map(|u| &u.di))
+        .collect();
+    for file in &di {
         for preference in &file.preferences {
             if preference.to == fqn && preference.from != fqn {
                 effective.push(preference.from.as_str());
@@ -160,10 +312,14 @@ pub fn php_markers(
         }
     }
 
+    // Magento applies the plugins of parent classes and interfaces too.
+    let parents = ancestors(index, &project, &doc.text);
+    effective.extend(parents.iter().map(|(name, _, _)| name.as_str()));
+
     // The class line: preferences naming or replacing it, and plugins targeting it.
     let short = fqn.rsplit('\\').next().unwrap_or(&fqn);
     if let Some(line) = text::php_type_line(&doc.text, short) {
-        for file in &index.di {
+        for file in &di {
             for preference in &file.preferences {
                 let (other, label) = if preference.to == fqn {
                     (&preference.from, "declared as a preference of")
@@ -226,8 +382,7 @@ pub fn php_markers(
 
     // Inside a plugin class: the class leads to the `<plugin>` declaring it,
     // each handler to the method it intercepts.
-    let own: Vec<(&str, &PluginDecl)> = index
-        .di
+    let own: Vec<(&str, &PluginDecl)> = di
         .iter()
         .flat_map(|file| file.plugins.iter().map(move |p| (file.path.as_str(), p)))
         .filter(|(_, p)| p.plugin == fqn)
@@ -247,14 +402,7 @@ pub fn php_markers(
             continue;
         };
         for &(_, plugin) in &own {
-            // ponytail: only methods declared in the target class itself; walk
-            // `extends` when inherited targets are needed.
-            let Some((path, text)) = read_class(index, doc, &plugin.target) else {
-                continue;
-            };
-            let Some((_, target_line)) = text::php_methods(&text)
-                .into_iter()
-                .find(|(declared, _)| *declared == method)
+            let Some((path, target_line)) = find_method(index, doc, &plugin.target, &method)
             else {
                 continue;
             };
@@ -271,8 +419,12 @@ pub fn php_markers(
 
     // Method lines: every before/around/after handler of the method. The host shows
     // one icon per line and a chooser when there are several targets.
-    let mut plugins: Vec<&PluginDecl> = index
-        .di
+    // A method declared here may be intercepted through a class inheriting it.
+    // ponytail: a child overriding the method is not told apart.
+    if let Some(heirs) = usages.and_then(|u| u.heirs.get(&fqn)) {
+        effective.extend(heirs.iter().map(String::as_str));
+    }
+    let mut plugins: Vec<&PluginDecl> = di
         .iter()
         .flat_map(|file| &file.plugins)
         .filter(|p| effective.contains(&p.target.as_str()) && !p.disabled)
@@ -286,6 +438,20 @@ pub fn php_markers(
         })
         .collect();
     for (method, line) in text::php_methods(&doc.text) {
+        // The webapi.xml routes calling this method, under any of its types.
+        for name in &effective {
+            let routes = usages.and_then(|u| u.services.get(&format!("{name}::{method}")));
+            for route in routes.into_iter().flatten() {
+                if seen.insert((line, route.path.clone(), route.line)) {
+                    markers.push(LineMarker {
+                        line,
+                        icon: Some(XML_ICON.into()),
+                        tooltip: format!("Web API route — {}", route.path),
+                        target: Some(location(route.path.clone(), route.line)),
+                    });
+                }
+            }
+        }
         for prefix in ["before", "around", "after"] {
             let handler = model::plugin_method_name(prefix, &method);
             for (plugin, path, declared) in &classes {

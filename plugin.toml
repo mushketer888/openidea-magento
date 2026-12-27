@@ -47,5 +47,5 @@ id = "plugin"
 icon = "icons/plugin.svg"
 
 [[contributes.providers]]
-kinds = ["definition", "line-markers"]
+kinds = ["definition", "line-markers", "completion", "diagnostics"]
 languages = ["xml", "php"]

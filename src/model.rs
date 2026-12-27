@@ -98,6 +98,21 @@ pub fn app_code_dir<'a>(index: &'a ModuleIndex, fqn: &str) -> Option<&'a Module>
 
 /// Candidate file paths for an FQN: project-relative `app/code` path first, then
 /// absolute PSR-4 paths.
+/// Where the module `Vendor_Module` lives: an app/code module, else the Composer
+/// package owning the `Vendor\Module\` namespace.
+pub fn module_dirs(index: &ModuleIndex, name: &str) -> Vec<String> {
+    if let Some(module) = index.modules.iter().find(|m| m.name == name) {
+        return vec![module.dir.clone()];
+    }
+    let namespace = format!("{}\\", name.replacen('_', "\\", 1));
+    index
+        .psr4
+        .iter()
+        .filter(|p| p.prefix == namespace)
+        .map(|p| p.base.trim_end_matches(['/', '\\']).to_owned())
+        .collect()
+}
+
 pub fn class_candidates(index: &ModuleIndex, fqn: &str) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(module) = app_code_dir(index, fqn)
@@ -198,12 +213,24 @@ pub fn parse_di(xml: &str) -> (Vec<PreferenceDecl>, Vec<PluginDecl>) {
 /// Class name → the XML elements naming it in an attribute, across the project.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Usages {
+    /// Names declared by `<virtualType>` anywhere.
+    pub virtual_types: std::collections::BTreeSet<String>,
     pub root: String,
     pub classes: BTreeMap<String, Vec<Usage>>,
     /// Event name → the `dispatch(` calls naming it.
     pub events: BTreeMap<String, Vec<Dispatch>>,
     /// Event name → its `<event>` declarations in events.xml.
     pub observers: BTreeMap<String, Vec<Dispatch>>,
+    /// Preferences and plugins declared by packages in `vendor/`.
+    pub di: Vec<DiFile>,
+    /// `Class::method` → the webapi.xml routes calling it.
+    pub services: BTreeMap<String, Vec<Dispatch>>,
+    /// Layout block or container name → its declarations.
+    pub blocks: BTreeMap<String, Vec<Dispatch>>,
+    /// Layout handle → the files of that name.
+    pub handles: BTreeMap<String, Vec<String>>,
+    /// Class → plugin targets that inherit from it.
+    pub heirs: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -234,9 +261,20 @@ pub fn dispatched_event(php: &str) -> Option<&str> {
     literal.then_some(name)
 }
 
-/// Records every attribute of `xml` that holds a namespaced class name, and the
-/// events an events.xml subscribes to.
+/// Records every attribute of `xml` that holds a namespaced class name, the
+/// events an events.xml subscribes to, webapi.xml service methods and layout
+/// block, container and handle names.
 pub fn collect_usages(usages: &mut Usages, path: &str, xml: &str) {
+    let layout = path.contains("/layout/") || path.contains("/page_layout/");
+    if path.contains("/layout/")
+        && let Some(handle) = path.rsplit('/').next().and_then(|f| f.strip_suffix(".xml"))
+    {
+        usages
+            .handles
+            .entry(handle.to_owned())
+            .or_default()
+            .push(path.to_owned());
+    }
     let mut reader = quick_xml::Reader::from_str(xml);
     let (mut line, mut counted) = (0u32, 0usize);
     loop {
@@ -248,10 +286,31 @@ pub fn collect_usages(usages: &mut Usages, path: &str, xml: &str) {
         counted = position;
         match reader.read_event() {
             Ok(quick_xml::events::Event::Start(e)) | Ok(quick_xml::events::Event::Empty(e)) => {
+                let tag = e.name().as_ref().to_owned();
+                let (mut class_attr, mut method_attr) = (None, None);
                 for a in e.attributes().flatten() {
                     let Ok(value) = a.normalized_value(quick_xml::XmlVersion::Implicit1_0) else {
                         continue;
                     };
+                    if tag == "virtualType" && a.key.as_ref() == "name" {
+                        usages.virtual_types.insert(value.trim().to_owned());
+                    }
+                    match a.key.as_ref() {
+                        "class" => class_attr = Some(value.trim().to_owned()),
+                        "method" => method_attr = Some(value.trim().to_owned()),
+                        "name" if layout && (tag == "block" || tag == "container") => {
+                            let declaration = Dispatch {
+                                path: path.to_owned(),
+                                line,
+                            };
+                            usages
+                                .blocks
+                                .entry(value.trim().to_owned())
+                                .or_default()
+                                .push(declaration);
+                        }
+                        _ => {}
+                    }
                     if path.ends_with("/events.xml")
                         && e.name().as_ref() == "event"
                         && a.key.as_ref() == "name"
@@ -282,6 +341,16 @@ pub fn collect_usages(usages: &mut Usages, path: &str, xml: &str) {
                                 tag: e.name().as_ref().to_owned(),
                             });
                     }
+                }
+                if tag == "service"
+                    && path.ends_with("/webapi.xml")
+                    && let (Some(class), Some(method)) = (class_attr, method_attr)
+                {
+                    let key = format!("{}::{method}", class.trim_start_matches('\\'));
+                    usages.services.entry(key).or_default().push(Dispatch {
+                        path: path.to_owned(),
+                        line,
+                    });
                 }
             }
             Ok(quick_xml::events::Event::Eof) | Err(_) => break,
