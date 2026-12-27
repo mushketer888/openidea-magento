@@ -1,0 +1,51 @@
+id = "mushketer888.magento"
+name = "Magento"
+version = "0.1.0"
+description = "Magento 2 / Adobe Commerce navigation: jump between PHP classes and di.xml, layout XML and events.xml, with gutter icons for XML usages, plugins and intercepted methods."
+authors = ["mushketer888 <mushketer888@gmail.com>"]
+license = "Apache-2.0"
+change-notes = "0.1.0 — Initial release: Magento project detection; click-through from di.xml and events.xml to PHP and back; gutter icons for XML usages, plugins and intercepted methods; settings page with index reload."
+categories = ["frameworks"]
+engines.openidea = "^1.4"
+icon = "icon.svg"
+wasm = "dist/plugin.wasm"
+activation = ["on-language:xml", "on-language:php"]
+
+[capabilities]
+required = [
+  "project.read",
+  "storage",
+  "events"
+]
+
+[contributes.settings]
+title = "Magento"
+
+[[contributes.settings.pages]]
+id = "general"
+title = "General"
+schema = "settings.schema.json"
+
+[[contributes.settings.pages.actions]]
+title = "Reload Module Index"
+command = "reload-index"
+
+[[contributes.commands]]
+id = "reload-index"
+title = "Magento: Reload Module Index"
+
+[[contributes.markerIcons]]
+id = "xml"
+icon = "icons/xml.svg"
+
+[[contributes.markerIcons]]
+id = "method"
+icon = "icons/method.svg"
+
+[[contributes.markerIcons]]
+id = "plugin"
+icon = "icons/plugin.svg"
+
+[[contributes.providers]]
+kinds = ["definition", "line-markers"]
+languages = ["xml", "php"]

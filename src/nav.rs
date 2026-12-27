@@ -1,0 +1,308 @@
+//! Go-to-declaration and gutter markers for di.xml ⇄ PHP classes.
+
+use crate::model::{self, ModuleIndex, PluginDecl, Usages};
+use crate::text;
+use openidea_plugin::host;
+use openidea_plugin::providers::{Document, LineMarker};
+use openidea_plugin::{Location, Position, Range};
+
+/// Gutter icons declared in `[[contributes.markerIcons]]`.
+const XML_ICON: &str = "icons/xml.svg";
+const METHOD_ICON: &str = "icons/method.svg";
+const PLUGIN_ICON: &str = "icons/plugin.svg";
+
+/// Resolves the class reference at `at` in an XML document
+/// (`preference`/`type`/`plugin type`).
+pub fn xml_definition(
+    index: &ModuleIndex,
+    usages: Option<&Usages>,
+    doc: &Document,
+    at: Position,
+) -> Vec<Location> {
+    let offset = text::offset_of(&doc.text, at.line, at.character);
+    let Some((value, _, _)) = text::xml_string_at(&doc.text, offset) else {
+        return Vec::new();
+    };
+    let value = value.trim().to_owned();
+    if value.is_empty() {
+        return Vec::new();
+    }
+
+    // `<event name="customer_logout">` in events.xml: the places dispatching it.
+    if doc.path.ends_with("/events.xml")
+        && doc
+            .text
+            .lines()
+            .nth(at.line as usize)
+            .is_some_and(|l| l.trim_start().starts_with("<event "))
+    {
+        return usages
+            .and_then(|u| u.events.get(&value))
+            .into_iter()
+            .flatten()
+            .map(|d| location(d.path.clone(), d.line))
+            .collect();
+    }
+
+    if value.contains('\\')
+        && let Some(location) = class_location(index, doc, &value)
+    {
+        return vec![location];
+    }
+    Vec::new()
+}
+
+/// The event name in `dispatch('…')`: every events.xml subscribing to it.
+pub fn php_definition(usages: Option<&Usages>, doc: &Document, at: Position) -> Vec<Location> {
+    let offset = text::offset_of(&doc.text, at.line, at.character);
+    let Some((name, start, _)) = text::xml_string_at(&doc.text, offset) else {
+        return Vec::new();
+    };
+    // `start` is past the opening quote; the call may put the name on its own line.
+    if !doc.text[..start - 1].trim_end().ends_with("dispatch(") {
+        return Vec::new();
+    }
+    usages
+        .and_then(|u| u.observers.get(&name))
+        .into_iter()
+        .flatten()
+        .map(|d| location(d.path.clone(), d.line))
+        .collect()
+}
+
+/// Class file location (its declaration line).
+pub fn class_location(index: &ModuleIndex, doc: &Document, fqn: &str) -> Option<Location> {
+    let (path, text) = read_class(index, doc, fqn)?;
+    let short = fqn.rsplit('\\').next().unwrap_or(fqn);
+    let line = text::php_type_line(&text, short).unwrap_or(0);
+    Some(location(path, line))
+}
+
+fn read_class(index: &ModuleIndex, doc: &Document, fqn: &str) -> Option<(String, String)> {
+    let project = host::project_of(&doc.path)?;
+    for candidate in model::class_candidates(index, fqn) {
+        if let Ok(text) = project.read_file(&candidate) {
+            return Some((candidate, text));
+        }
+    }
+    None
+}
+
+fn location(path: String, line: u32) -> Location {
+    Location {
+        path,
+        range: Range::new(Position::new(line, 0), Position::new(line, 0)),
+    }
+}
+
+fn attribute_in(raw: &str, name: &str) -> Option<String> {
+    let key = format!("{name}=\"");
+    let start = raw.find(&key)? + key.len();
+    let end = raw[start..].find('"')? + start;
+    let value = raw[start..end].trim().to_owned();
+    (!value.is_empty()).then_some(value)
+}
+
+/// Markers in di.xml: every `preference`/`plugin` line opens its class.
+pub fn xml_markers(index: &ModuleIndex, doc: &Document) -> Vec<LineMarker> {
+    if host::setting_bool("markerXml") == Some(false) {
+        return Vec::new();
+    }
+    let mut markers = Vec::new();
+    for (line, raw) in doc.text.lines().enumerate() {
+        let trimmed = raw.trim_start();
+        if !(trimmed.starts_with("<preference") || trimmed.starts_with("<plugin")) {
+            continue;
+        }
+        let Some(fqn) = attribute_in(raw, "type") else {
+            continue;
+        };
+        if let Some(location) = class_location(index, doc, &fqn) {
+            markers.push(LineMarker {
+                line: line as u32,
+                icon: Some("navigate".into()),
+                tooltip: format!("Open {fqn}"),
+                target: Some(location),
+            });
+        }
+    }
+    markers
+}
+
+/// Markers in a PHP class: its di.xml declarations, and the plugins intercepting its methods.
+pub fn php_markers(
+    index: &ModuleIndex,
+    usages: Option<&Usages>,
+    doc: &Document,
+) -> Vec<LineMarker> {
+    if host::setting_bool("markerPhp") == Some(false) {
+        return Vec::new();
+    }
+    let project = match host::project_of(&doc.path) {
+        Some(project) => project,
+        None => return Vec::new(),
+    };
+    let root = project.root().unwrap_or_default();
+    let Some(fqn) = model::fqn_of_path(index, &root, &doc.path) else {
+        return Vec::new();
+    };
+    let mut markers: Vec<LineMarker> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    // Plugins target configuration type names: the class itself, plus any type it is
+    // a preference *of* (interceptors of the original type still apply to it).
+    let mut effective: Vec<&str> = vec![fqn.as_str()];
+    for file in &index.di {
+        for preference in &file.preferences {
+            if preference.to == fqn && preference.from != fqn {
+                effective.push(preference.from.as_str());
+            }
+        }
+    }
+
+    // The class line: preferences naming or replacing it, and plugins targeting it.
+    let short = fqn.rsplit('\\').next().unwrap_or(&fqn);
+    if let Some(line) = text::php_type_line(&doc.text, short) {
+        for file in &index.di {
+            for preference in &file.preferences {
+                let (other, label) = if preference.to == fqn {
+                    (&preference.from, "declared as a preference of")
+                } else if preference.from == fqn {
+                    (&preference.to, "replaced by the preference")
+                } else {
+                    continue;
+                };
+                if seen.insert((line, file.path.clone(), preference.line)) {
+                    markers.push(LineMarker {
+                        line,
+                        icon: Some(XML_ICON.into()),
+                        tooltip: format!("{label} {other} — {}", file.path),
+                        target: Some(location(file.path.clone(), preference.line)),
+                    });
+                }
+            }
+            for plugin in file
+                .plugins
+                .iter()
+                .filter(|p| effective.contains(&p.target.as_str()) && !p.disabled)
+            {
+                if seen.insert((line, file.path.clone(), plugin.target_line)) {
+                    markers.push(LineMarker {
+                        line,
+                        icon: Some(XML_ICON.into()),
+                        tooltip: format!("{} — {}", plugin.target, file.path),
+                        target: Some(location(file.path.clone(), plugin.target_line)),
+                    });
+                }
+                if let Some(location) = class_location(index, doc, &plugin.plugin) {
+                    markers.push(LineMarker {
+                        line,
+                        icon: Some(PLUGIN_ICON.into()),
+                        tooltip: format!(
+                            "Intercepted by {} (sortOrder {})",
+                            plugin.plugin, plugin.sort_order
+                        ),
+                        target: Some(location),
+                    });
+                }
+            }
+        }
+    }
+
+    // Every other XML naming the class (layout blocks, di.xml of packages). Same
+    // icon as above, so the host merges them into one chooser.
+    if let Some(line) = text::php_type_line(&doc.text, short) {
+        for usage in usages.and_then(|u| u.classes.get(&fqn)).into_iter().flatten() {
+            if seen.insert((line, usage.path.clone(), usage.line)) {
+                markers.push(LineMarker {
+                    line,
+                    icon: Some(XML_ICON.into()),
+                    tooltip: format!("{} — {}", usage.tag, usage.path),
+                    target: Some(location(usage.path.clone(), usage.line)),
+                });
+            }
+        }
+    }
+
+    // Inside a plugin class: the class leads to the `<plugin>` declaring it,
+    // each handler to the method it intercepts.
+    let own: Vec<(&str, &PluginDecl)> = index
+        .di
+        .iter()
+        .flat_map(|file| file.plugins.iter().map(move |p| (file.path.as_str(), p)))
+        .filter(|(_, p)| p.plugin == fqn)
+        .collect();
+    if let Some(line) = text::php_type_line(&doc.text, short) {
+        for &(path, plugin) in &own {
+            markers.push(LineMarker {
+                line,
+                icon: Some(XML_ICON.into()),
+                tooltip: format!("Plugin for {} — {path}", plugin.target),
+                target: Some(location(path.to_owned(), plugin.line)),
+            });
+        }
+    }
+    for (name, line) in text::php_methods(&doc.text) {
+        let Some((_, method)) = model::split_plugin_method(&name) else {
+            continue;
+        };
+        for &(_, plugin) in &own {
+            // ponytail: only methods declared in the target class itself; walk
+            // `extends` when inherited targets are needed.
+            let Some((path, text)) = read_class(index, doc, &plugin.target) else {
+                continue;
+            };
+            let Some((_, target_line)) = text::php_methods(&text)
+                .into_iter()
+                .find(|(declared, _)| *declared == method)
+            else {
+                continue;
+            };
+            if seen.insert((line, path.clone(), target_line)) {
+                markers.push(LineMarker {
+                    line,
+                    icon: Some(METHOD_ICON.into()),
+                    tooltip: format!("{}::{method}", plugin.target),
+                    target: Some(location(path, target_line)),
+                });
+            }
+        }
+    }
+
+    // Method lines: every before/around/after handler of the method. The host shows
+    // one icon per line and a chooser when there are several targets.
+    let mut plugins: Vec<&PluginDecl> = index
+        .di
+        .iter()
+        .flat_map(|file| &file.plugins)
+        .filter(|p| effective.contains(&p.target.as_str()) && !p.disabled)
+        .collect();
+    plugins.sort_by_key(|p| p.sort_order);
+    let classes: Vec<_> = plugins
+        .iter()
+        .filter_map(|p| {
+            let (path, text) = read_class(index, doc, &p.plugin)?;
+            Some((*p, path, text::php_methods(&text)))
+        })
+        .collect();
+    for (method, line) in text::php_methods(&doc.text) {
+        for prefix in ["before", "around", "after"] {
+            let handler = model::plugin_method_name(prefix, &method);
+            for (plugin, path, declared) in &classes {
+                let Some((_, target_line)) = declared.iter().find(|(name, _)| *name == handler)
+                else {
+                    continue;
+                };
+                if seen.insert((line, path.clone(), *target_line)) {
+                    markers.push(LineMarker {
+                        line,
+                        icon: Some(PLUGIN_ICON.into()),
+                        tooltip: format!("{}::{handler}", plugin.plugin),
+                        target: Some(location(path.clone(), *target_line)),
+                    });
+                }
+            }
+        }
+    }
+    markers
+}

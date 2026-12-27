@@ -1,0 +1,122 @@
+# Magento 2 for OpenIDEA
+
+Magento 2 / Adobe Commerce / Mage-OS development support for [OpenIDEA](https://github.com/l0ng-ai/openidea).
+
+## Features (0.1.0)
+
+- **Project detection** — a folder is a Magento root when it has
+  `vendor/magento/framework`, `vendor/mage-os/framework` or
+  `lib/internal/Magento/Framework`. Other projects get an empty index and no
+  navigation, so the plugin stays quiet in non-Magento repositories.
+- **Module index** — reads `app/code/*/*/etc/module.xml` (module name from
+  `<module name="…"/>`) and `vendor/composer/installed.json` (PSR-4 prefixes,
+  longest prefix wins). Every PHP class name resolves to its file: `app/code`
+  first, then the owning Composer package. The index is cached in plugin storage
+  and rebuilt on demand with **Magento: Reload Module Index**.
+- **Go to declaration from `di.xml`** (`definition` provider, language `xml`):
+  - `<preference for="…" type="Vendor\Module\…"/>` — clicking the `type` (or
+    `for`) value opens the class file at its `class` line.
+  - `<plugin type="Vendor\Module\Plugin\…"/>` — opens the plugin class.
+  - In `events.xml`, an event name opens the `dispatch('<name>'` calls that
+    trigger it (names built at run time are not found).
+  - In PHP, the event name in `dispatch('<name>'` opens the `events.xml`
+    declarations subscribing to it.
+- **Bidirectional gutter markers** (`line-markers` provider):
+  - In a PHP class — the class line points to the `di.xml` declarations that
+    name it (`preference`, `type`) and to the plugin classes of the type; each
+    method line points to every `before`/`around`/`after<Method>` handler that
+    intercepts it, with a chooser when there are several. Plugins declared for a
+    type this class is a preference *of* are included. The class line also lists
+    every layout XML and `di.xml` in `app/` and `vendor/` naming the class. This
+    list is built once on the first editor event; **Magento: Reload Module
+    Index** rebuilds it.
+  - In a plugin class — the class line points to its `<plugin>` declaration, and
+    each `before`/`around`/`after<Method>` handler points to the intercepted
+    method (methods declared in the target class itself, not inherited ones).
+  - In `di.xml` — markers on `<preference>`/`<plugin>` lines open the class.
+
+## Setup: include `vendor/`
+
+Magento git-ignores `vendor/`, and OpenIDEA shows plugins no git-ignored files.
+Without the step below, the class-line XML list and the `events.xml` navigation
+only see `app/`.
+
+1. Create a `.ignore` file in the project root with this line:
+
+   ```
+   !/vendor/*
+   ```
+
+2. Reopen the project and wait for indexing to finish.
+3. Run **Magento: Reload Module Index**.
+
+The IDE then indexes all of `vendor/`: the first indexing takes longer, and
+project search also returns matches from `vendor/`.
+
+## Settings
+
+Settings › Plugins › Magento › General (the page also has a **Reload Module
+Index** button):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `includeVendor` | `true` | Resolve class names from `vendor/` packages via `vendor/composer/installed.json` |
+| `markerPhp` | `true` | Gutter markers in PHP classes |
+| `markerXml` | `true` | Gutter markers in `di.xml` |
+
+## Commands
+
+- `Magento: Reload Module Index` (`mushketer888.magento.reload-index`) —
+  rebuilds the module/PSR-4/di.xml index and reports its size.
+
+## Capabilities
+
+- `project.read` — read project files and list them.
+- `storage` — cache the module index and the XML class usages.
+- `events` — build those usages when a file is opened or focused.
+
+No network, no processes, no file writes.
+
+## Limitations
+
+- The reverse (PHP → `di.xml`) index scans `app/code/**/etc/**/di.xml` only;
+  `vendor/` di.xml files are not indexed (vendor classes still resolve for
+  forward navigation through `installed.json`).
+- Plugin method names are resolved by scanning `function` declarations in the
+  plugin class (no PHP parser); unconventional formatting may be missed.
+- No `urn:magento:…` XSD validation (the XML language server owns schema checks).
+
+## Build
+
+```sh
+cargo test                                  # MockHost, no IDE needed
+cargo build --release --target wasm32-wasip2
+cp target/wasm32-wasip2/release/openidea_plugin_magento.wasm dist/plugin.wasm
+openidea-plugin check .                     # manifest + package validation
+openidea-plugin pack . --key publisher.key --publisher <publisher>
+```
+
+## Screenshots
+
+All XML usages of a class, from the gutter icon on its `class` line:
+
+![XML usages of a PHP class](screenshots/class-xml-usages.png)
+
+Click on an event name in `dispatch()` to list the `events.xml` subscribing to it:
+
+![events.xml observers of customer_logout](screenshots/event-observers.png)
+
+![Observer chooser, closer view](screenshots/event-observers-chooser.png)
+
+A plugin handler has a gutter icon that opens the intercepted method:
+
+![Method icon on a plugin handler](screenshots/plugin-method-marker.png)
+
+The plug icon on an intercepted method lists every handler:
+
+![Plugin handlers of logout()](screenshots/plugin-handlers-chooser.png)
+
+## License
+
+Apache-2.0. Not affiliated with Adobe, Magento, or Mage-OS; product names are
+used descriptively.

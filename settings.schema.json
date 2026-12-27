@@ -1,0 +1,20 @@
+{
+  "properties": {
+    "includeVendor": {
+      "type": "boolean",
+      "title": "Resolve classes from vendor packages",
+      "description": "To see layout, di.xml and events from vendor/ (git-ignored), create a .ignore file in the project root with the line !/vendor/* then reopen the project and press Reload Module Index.",
+      "default": true
+    },
+    "markerPhp": {
+      "type": "boolean",
+      "title": "Show di.xml markers in PHP classes",
+      "default": true
+    },
+    "markerXml": {
+      "type": "boolean",
+      "title": "Show class markers in di.xml",
+      "default": true
+    }
+  }
+}
