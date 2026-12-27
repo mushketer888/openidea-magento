@@ -1,5 +1,6 @@
 //! Inspections of the edited document.
 
+use crate::index;
 use crate::model::{self, ModuleIndex, Usages};
 use openidea_plugin::providers::Document;
 use openidea_plugin::{Diagnostic, Position, Range, Severity, host};
@@ -84,11 +85,13 @@ pub fn unknown_classes(
                     | ("crontab.xml", "job", "instance")
             ) || (layout && n.element == "block" && n.attribute == "class")
                 || (file == "di.xml" && n.attribute == "object")
+                || (file == "system.xml" && n.attribute == "model")
         })
         .filter(|n| {
             let fqn = n.value.trim_start_matches('\\');
             // ponytail: virtual types added elsewhere since the last index
             // reload are reported until the next one.
+            let fqn = fqn.split("::").next().unwrap_or(fqn);
             !declared.contains(&n.value.as_str())
                 && !usages.virtual_types.contains(fqn)
                 && !exists(project, index, fqn)
@@ -98,6 +101,98 @@ pub fn unknown_classes(
             warning(&doc.text, n.at, n.value.len(), message)
         })
         .collect()
+}
+
+/// In di.xml: disabling a plugin that is not declared, and taking a plugin name
+/// another file already uses for the same type.
+pub fn plugin_names(
+    project: &host::Project,
+    index: &ModuleIndex,
+    usages: &Usages,
+    doc: &Document,
+) -> Vec<Diagnostic> {
+    // Without the packages' di.xml their plugins cannot be told from typos.
+    if !doc.path.ends_with("/di.xml") || usages.di.is_empty() {
+        return Vec::new();
+    }
+    let names = xml_names(&doc.text);
+    let value = |tag: usize, attribute: &str| {
+        names
+            .iter()
+            .find(|n| n.tag == tag && n.attribute == attribute)
+    };
+    let mut found = Vec::new();
+    let mut target = "";
+    let mut here: Vec<(&str, &str)> = Vec::new();
+    for n in &names {
+        if n.depth == 1 && n.attribute == "name" {
+            target = n.value.trim_start_matches('\\');
+        }
+        if n.element != "plugin" || n.attribute != "name" {
+            continue;
+        }
+        let name = n.value.as_str();
+        let declared = || {
+            index
+                .di
+                .iter()
+                .chain(&usages.di)
+                .flat_map(|f| f.plugins.iter().map(move |p| (f.path.as_str(), p)))
+                .filter(|(_, p)| p.name == name)
+        };
+        let class = value(n.tag, "type").map(|t| t.value.trim_start_matches('\\'));
+        let disabled = value(n.tag, "disabled").is_some_and(|d| d.value == "true");
+        let message = match class {
+            None if disabled => {
+                // The plugin may be declared for a parent of the target.
+                let Some((_, source)) = index::read_class(index, project, target) else {
+                    continue;
+                };
+                let mut types: Vec<String> = index::ancestors(index, project, &source)
+                    .into_iter()
+                    .map(|(fqn, _, _)| fqn)
+                    .collect();
+                types.push(target.to_owned());
+                if declared().any(|(_, p)| types.contains(&p.target)) {
+                    continue;
+                }
+                format!("No plugin named {name} is declared for {target}")
+            }
+            Some(class) if !disabled => {
+                let repeated = here.contains(&(target, name));
+                here.push((target, name));
+                let other = declared().find(|(path, p)| {
+                    !doc.path.ends_with(path)
+                        && areas_meet(&doc.path, path)
+                        && p.target == target
+                        && p.plugin.trim_start_matches('\\') != class
+                        && !p.disabled
+                });
+                match other {
+                    Some((path, p)) => {
+                        format!("Plugin name {name} is already used by {} in {path}", p.plugin)
+                    }
+                    None if repeated => format!("Plugin name {name} is used twice"),
+                    None => continue,
+                }
+            }
+            _ => continue,
+        };
+        found.push(warning(&doc.text, n.at, name.len(), message));
+    }
+    found
+}
+
+/// Whether Magento can load both di.xml files at once: the same area, or one
+/// of them global.
+fn areas_meet(a: &str, b: &str) -> bool {
+    fn area(path: &str) -> &str {
+        path.rsplit_once("etc/")
+            .and_then(|(_, rest)| rest.split_once('/'))
+            .map_or("", |(area, _)| area)
+    }
+    let (a, b) = (area(a), area(b));
+    a.is_empty() || b.is_empty() || a == b
 }
 
 /// Whether `fqn` may exist: `true` also when there is no way to tell.
@@ -118,6 +213,10 @@ fn exists(project: &host::Project, index: &ModuleIndex, fqn: &str) -> bool {
     for name in std::iter::once(fqn).chain(generated) {
         let mut candidates = model::class_candidates(index, name);
         // A module created since the last index reload.
+        // The setup application is autoloaded by the root composer.json.
+        if name.starts_with("Magento\\Setup\\") {
+            candidates.push(format!("setup/src/{}.php", name.replace('\\', "/")));
+        }
         let parts: Vec<&str> = name.splitn(3, '\\').collect();
         if let [vendor, module, rest] = parts[..] {
             candidates.push(format!(
@@ -144,11 +243,14 @@ fn exists(project: &host::Project, index: &ModuleIndex, fqn: &str) -> bool {
 
 struct Name {
     element: String,
-    /// `object` for the text of an `xsi:type="object"` element.
+    /// `object` and `model` name the text of `xsi:type="object"` and of
+    /// system.xml `*_model` elements.
     attribute: &'static str,
     value: String,
     at: usize,
     depth: usize,
+    /// Offset of the element, shared by its attributes.
+    tag: usize,
 }
 
 /// The attribute values and object arguments of `xml`, outside comments.
@@ -156,7 +258,7 @@ fn xml_names(xml: &str) -> Vec<Name> {
     let mut reader = quick_xml::Reader::from_str(xml);
     let mut found = Vec::new();
     let mut depth = 0;
-    let mut object = false;
+    let mut text_of = None;
     loop {
         let start = reader.buffer_position() as usize;
         let event = reader.read_event();
@@ -166,7 +268,7 @@ fn xml_names(xml: &str) -> Vec<Name> {
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
                 let element = String::from_utf8_lossy(e.name().as_ref().as_bytes())
                     .to_ascii_lowercase();
-                for attribute in ["name", "for", "type", "class", "instance"] {
+                for attribute in ["name", "for", "type", "class", "instance", "disabled"] {
                     if let Some((at, value)) = attribute_value(raw, attribute) {
                         found.push(Name {
                             element: element.clone(),
@@ -174,27 +276,37 @@ fn xml_names(xml: &str) -> Vec<Name> {
                             value: value.to_owned(),
                             at: start + at,
                             depth,
+                            tag: start,
                         });
                     }
                 }
                 let opens = matches!(event, Ok(Event::Start(_)));
-                object = opens && raw.contains("xsi:type=\"object\"");
+                text_of = if !opens {
+                    None
+                } else if raw.contains("xsi:type=\"object\"") {
+                    Some("object")
+                } else {
+                    ["source_model", "backend_model", "frontend_model"]
+                        .contains(&element.as_str())
+                        .then_some("model")
+                };
                 depth += usize::from(opens);
             }
-            Ok(Event::Text(_)) if object => {
+            Ok(Event::Text(_)) if let Some(attribute) = text_of => {
                 let value = raw.trim();
                 if !value.is_empty() {
                     found.push(Name {
                         element: String::new(),
-                        attribute: "object",
+                        attribute,
                         value: value.to_owned(),
                         at: start + raw.find(value).unwrap_or(0),
                         depth,
+                        tag: start,
                     });
                 }
             }
             Ok(Event::End(_)) => {
-                object = false;
+                text_of = None;
                 depth = depth.saturating_sub(1);
             }
             Ok(Event::Eof) | Err(_) => return found,

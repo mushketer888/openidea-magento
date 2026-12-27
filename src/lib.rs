@@ -167,6 +167,7 @@ impl DiagnosticsProvider for MagentoPlugin {
             && let Some(usages) = self.usages(&index.root)
         {
             found.extend(check::unknown_classes(&project, &index, usages, doc));
+            found.extend(check::plugin_names(&project, &index, usages, doc));
         }
         found
     }
@@ -568,6 +569,108 @@ mod tests {
             assert!(found[0].message.contains("Acme_Shop"));
             assert_eq!(found[0].range.start.line, 1);
         }
+    }
+
+    #[test]
+    fn generated_names_element_text_and_module_names_navigate() {
+        let mock = workspace();
+        mock.add_file(
+            "app/code/Acme/Shop/etc/module.xml",
+            r#"<config><module name="Acme_Shop"/></config>"#,
+        );
+        let mut plugin = MagentoPlugin::default();
+        let xml = "<config>\n <a xsi:type=\"object\">Acme\\Shop\\Model\\Product</a>\n <type name=\"Acme\\Shop\\Model\\ProductFactory\"/>\n <sequence><module name=\"Acme_Shop\"/></sequence>\n</config>\n";
+        let doc = document("/project/app/code/Acme/Shop/etc/di.xml", "xml", xml);
+        for (line, column, file) in [
+            (1, 30, "Model/Product.php"),
+            (2, 20, "Model/Product.php"),
+            (3, 28, "etc/module.xml"),
+        ] {
+            let found = plugin.definition(&doc, Position::new(line, column));
+            assert_eq!(found.len(), 1, "line {line}: {found:?}");
+            assert!(found[0].path.ends_with(file), "{found:?}");
+        }
+    }
+
+    #[test]
+    fn wrong_plugin_names_and_system_models_warn() {
+        let mock = workspace();
+        mock.add_file(
+            "vendor/magento/module-x/etc/di.xml",
+            "<config><type name=\"Acme\\Shop\\Model\\Product\"><plugin name=\"core\" type=\"Acme\\Shop\\Plugin\\Price\"/></type></config>",
+        );
+        let mut plugin = MagentoPlugin::default();
+        plugin.handle_events(&[], &mock.invocation());
+        let di = document(
+            "/project/app/code/Acme/Shop/etc/frontend/di.xml",
+            "xml",
+            r#"<config>
+  <type name="Acme\Shop\Model\Product">
+    <plugin name="core" disabled="true"/>
+    <plugin name="coer" disabled="true"/>
+    <plugin name="core" type="Acme\Shop\Model\Product"/>
+  </type>
+</config>
+"#,
+        );
+        let found: Vec<String> = plugin.diagnostics(&di).into_iter().map(|d| d.message).collect();
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found[0].contains("coer") && found[1].contains("already used"), "{found:?}");
+
+        // Areas never loaded together, and the same class with a leading `\`.
+        mock.add_file(
+            "app/code/Acme/Shop/etc/graphql/di.xml",
+            "<config><type name=\"A\\B\"><plugin name=\"n\" type=\"C\\D\"/></type></config>",
+        );
+        mock.add_file(
+            "app/code/Acme/Shop/etc/webapi_rest/di.xml",
+            "<config><type name=\"A\\E\"><plugin name=\"n\" type=\"\\C\\D\"/></type></config>",
+        );
+        plugin.run_command("reload-index", &mock.invocation(), None).unwrap();
+        let admin = document(
+            "/project/app/code/Acme/Shop/etc/adminhtml/di.xml",
+            "xml",
+            "<config><type name=\"A\\B\"><plugin name=\"n\" type=\"X\\Y\"/></type></config>",
+        );
+        let global = document(
+            "/project/app/code/Acme/Shop/etc/di.xml",
+            "xml",
+            "<config><type name=\"A\\E\"><plugin name=\"n\" type=\"C\\D\"/></type></config>",
+        );
+        for doc in [admin, global] {
+            let found = plugin.diagnostics(&doc);
+            assert!(!found.iter().any(|d| d.message.contains("already used")), "{found:?}");
+        }
+
+        let system = document(
+            "/project/app/code/Acme/Shop/etc/adminhtml/system.xml",
+            "xml",
+            "<config>\n <source_model>Acme\\Shop\\Model\\Product</source_model>\n <backend_model>Acme\\Shop\\Model\\Nope</backend_model>\n</config>\n",
+        );
+        let found = plugin.diagnostics(&system);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].range.start.line, 2);
+    }
+
+    #[test]
+    fn setup_application_classes_are_known() {
+        let mock = workspace();
+        mock.add_dir("vendor/magento/framework");
+        mock.add_file("setup/src/Magento/Setup/Module/Setup.php", "<?php class Setup {}");
+        mock.add_file(
+            "vendor/composer/installed.json",
+            r#"{"packages":[{"name":"magento/framework","install-path":"../magento/framework","autoload":{"psr-4":{"Magento\\Framework\\":""}}}]}"#,
+        );
+        let mut plugin = MagentoPlugin::default();
+        plugin.handle_events(&[], &mock.invocation());
+        let di = document(
+            "/project/app/etc/di.xml",
+            "xml",
+            "<config><preference for=\"Magento\\Setup\\Module\\Setup\" type=\"\\Magento\\Setup\\Module\\Nope\"/></config>",
+        );
+        let found = plugin.diagnostics(&di);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].message.contains("Nope"), "{found:?}");
     }
 
     #[test]

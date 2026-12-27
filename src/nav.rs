@@ -26,7 +26,13 @@ pub fn xml_definition(
         return templates;
     }
     let Some((value, start, _)) = text::xml_string_at(&doc.text, offset) else {
-        return Vec::new();
+        // A class written between tags: `xsi:type="object"`, `source_model`.
+        return element_text(&doc.text, offset)
+            .map(|t| t.split("::").next().unwrap_or(t).trim_start_matches('\\'))
+            .filter(|t| t.contains('\\'))
+            .and_then(|fqn| class_location(index, doc, fqn))
+            .into_iter()
+            .collect();
     };
     let value = value.trim().to_owned();
     if let Some(usages) = usages {
@@ -42,6 +48,20 @@ pub fn xml_definition(
     }
     if value.is_empty() {
         return Vec::new();
+    }
+    // `<module name="X"/>` (sequence, routes.xml) leads to that module.
+    if element_at(&doc.text, offset).is_some_and(|e| e.starts_with("<module "))
+        && let Some(project) = host::project_of(&doc.path)
+    {
+        let found: Vec<Location> = model::module_dirs(index, &value)
+            .into_iter()
+            .map(|dir| format!("{dir}/etc/module.xml"))
+            .filter(|path| project.exists(path).unwrap_or(false))
+            .map(|path| location(path, 0))
+            .collect();
+        if !found.is_empty() {
+            return found;
+        }
     }
 
     // `<event name="customer_logout">` in events.xml: the places dispatching it.
@@ -82,6 +102,14 @@ fn method_location(
     find_method(index, doc, fqn, method)
         .map(|(path, line)| location(path, line))
         .or_else(|| class_location(index, doc, fqn))
+}
+
+/// The text between two tags around `offset`.
+fn element_text(text: &str, offset: usize) -> Option<&str> {
+    let start = text[..offset].rfind(['<', '>'])?;
+    let end = offset + text[offset..].find(['<', '>'])?;
+    (text[start..].starts_with('>') && text[end..].starts_with('<'))
+        .then(|| text[start + 1..end].trim())
 }
 
 /// The tag around `offset`, from its `<` to the `>`.
@@ -225,7 +253,16 @@ pub fn php_definition(
 
 /// Class file location (its declaration line).
 pub fn class_location(index: &ModuleIndex, doc: &Document, fqn: &str) -> Option<Location> {
-    let (path, text) = read_class(index, doc, fqn)?;
+    // Factories and proxies are generated: open the class they are named after.
+    let (fqn, (path, text)) = match read_class(index, doc, fqn) {
+        Some(found) => (fqn, found),
+        None => {
+            let source = ["\\Proxy", "\\Interceptor", "Factory"]
+                .iter()
+                .find_map(|suffix| fqn.strip_suffix(suffix))?;
+            (source, read_class(index, doc, source)?)
+        }
+    };
     let short = fqn.rsplit('\\').next().unwrap_or(fqn);
     let line = text::php_type_line(&text, short).unwrap_or(0);
     Some(location(path, line))

@@ -29,6 +29,10 @@ Magento 2 / Adobe Commerce / Mage-OS development support for [OpenIDEA](https://
 - **Inheritance, packages and Web API** — plugin icons also follow parent
   classes and interfaces, include plugins declared in `vendor/`, and a method
   served by `webapi.xml` has a gutter icon leading to its route.
+- **More clicks in XML** — `…Factory` and `…\Proxy` open the class they are
+  generated from; class names between tags (`xsi:type="object"`,
+  `source_model`) open too; `<module name="…"/>` opens that module's
+  `module.xml`.
 - **Templates** — `Vendor_Module::path.phtml` in XML or PHP opens the module's
   template file. Theme overrides are not followed.
 - **Bidirectional gutter markers** (`line-markers` provider):
@@ -78,8 +82,11 @@ Index** button):
 
 - Event names inside `<event name="…">` of `events.xml`.
 - A warning on `cacheable="false"` in any layout file.
+- A warning when `di.xml` disables a plugin nobody declares, or reuses a plugin
+  name another file gave the same type.
 - A warning on a class or virtual type that does not exist (`di.xml`,
-  `events.xml`, `webapi.xml`, `crontab.xml`, layout `<block class>`).
+  `events.xml`, `webapi.xml`, `crontab.xml`, `system.xml` models, layout
+  `<block class>`).
 - A warning when `module.xml` or `registration.php` of an `app/code` module
   does not name it after its directory.
 
