@@ -4,6 +4,16 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// Bumped when parsing changes, so that stored indexes are built again.
+pub const FORMAT: u32 = 1;
+
+/// The area of a `…/etc/<area>/file.xml` path, "" when global.
+pub fn area(path: &str) -> &str {
+    path.rsplit_once("/etc/")
+        .and_then(|(_, rest)| rest.split_once('/'))
+        .map_or("", |(area, _)| area)
+}
+
 /// `vendor/magento/framework`, `vendor/mage-os/framework` or the git layout.
 pub const FRAMEWORK_MARKERS: [&str; 3] = [
     "vendor/magento/framework",
@@ -21,6 +31,8 @@ pub struct Module {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ModuleIndex {
+    #[serde(default)]
+    pub format: u32,
     pub root: String,
     pub modules: Vec<Module>,
     /// PSR-4 prefixes from `vendor/composer/installed.json`, longest first.
@@ -114,6 +126,7 @@ pub fn module_dirs(index: &ModuleIndex, name: &str) -> Vec<String> {
 }
 
 pub fn class_candidates(index: &ModuleIndex, fqn: &str) -> Vec<String> {
+    let fqn = fqn.trim_start_matches('\\');
     let mut out = Vec::new();
     if let Some(module) = app_code_dir(index, fqn)
         && let Some(ns) = module_namespace(&module.name)
@@ -166,30 +179,35 @@ pub fn parse_di(xml: &str) -> (Vec<PreferenceDecl>, Vec<PluginDecl>) {
                                 .map(|v| v.into_owned())
                         })
                 };
+                // Magento accepts `\Vendor\Class` as well as `Vendor\Class`.
+                let class = |key: &str| attr(key).map(|v| v.trim_start_matches('\\').to_owned());
                 match name.as_str() {
                     "preference" => {
-                        if let (Some(from), Some(to)) = (attr("for"), attr("type")) {
+                        if let (Some(from), Some(to)) = (class("for"), class("type")) {
                             preferences.push(PreferenceDecl { from, to, line });
                         }
                     }
                     "type" => {
-                        if let Some(target) = attr("name") {
+                        if let Some(target) = class("name") {
                             current_target = Some((target, line));
                         }
                     }
                     "plugin" => {
-                        if let (Some((target, target_line)), Some(plugin)) =
-                            (current_target.clone(), attr("type"))
+                        let plugin = class("type");
+                        let disabled =
+                            attr("disabled").is_some_and(|v| v.eq_ignore_ascii_case("true"));
+                        // Disabling names no class: `plugin` is then empty.
+                        if let Some((target, target_line)) = current_target.clone()
+                            && (plugin.is_some() || disabled)
                         {
                             plugins.push(PluginDecl {
                                 target,
                                 name: attr("name").unwrap_or_default(),
-                                plugin,
+                                plugin: plugin.unwrap_or_default(),
                                 sort_order: attr("sortOrder")
                                     .and_then(|v| v.trim().parse::<i32>().ok())
                                     .unwrap_or(0),
-                                disabled: attr("disabled")
-                                    .is_some_and(|v| v.eq_ignore_ascii_case("true")),
+                                disabled,
                                 line,
                                 target_line,
                             });
@@ -215,6 +233,8 @@ pub fn parse_di(xml: &str) -> (Vec<PreferenceDecl>, Vec<PluginDecl>) {
 pub struct Usages {
     /// Virtual type name → its `<virtualType>` declarations.
     pub virtual_types: BTreeMap<String, Vec<Dispatch>>,
+    #[serde(default)]
+    pub format: u32,
     pub root: String,
     pub classes: BTreeMap<String, Vec<Usage>>,
     /// Event name → the `dispatch(` calls naming it.
@@ -233,6 +253,33 @@ pub struct Usages {
     pub handles: BTreeMap<String, Vec<String>>,
     /// Class → plugin targets that inherit from it.
     pub heirs: BTreeMap<String, Vec<String>>,
+}
+
+impl Usages {
+    /// Drops what the `app/` file at `path` contributed.
+    pub fn forget(&mut self, path: &str) {
+        let kept = |other: &str| other != path;
+        for map in [
+            &mut self.virtual_types,
+            &mut self.observers,
+            &mut self.observer_names,
+            &mut self.services,
+            &mut self.blocks,
+        ] {
+            map.retain(|_, list| {
+                list.retain(|d| kept(&d.path));
+                !list.is_empty()
+            });
+        }
+        self.classes.retain(|_, list| {
+            list.retain(|u| kept(&u.path));
+            !list.is_empty()
+        });
+        self.handles.retain(|_, list| {
+            list.retain(|p| kept(p));
+            !list.is_empty()
+        });
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -302,7 +349,7 @@ pub fn collect_usages(usages: &mut Usages, path: &str, xml: &str) {
                         };
                         usages
                             .virtual_types
-                            .entry(value.trim().to_owned())
+                            .entry(value.trim().trim_start_matches('\\').to_owned())
                             .or_default()
                             .push(declaration);
                     }
@@ -486,13 +533,13 @@ pub fn normalize(path: &str) -> String {
             other => parts.push(other),
         }
     }
-    let absolute = path.starts_with('/');
-    let joined = parts.join("/");
-    if absolute {
-        format!("/{joined}")
-    } else {
-        joined
-    }
+    // `//server/share` keeps both slashes.
+    let root = match path {
+        p if p.starts_with("//") => "//",
+        p if p.starts_with('/') => "/",
+        _ => "",
+    };
+    format!("{root}{}", parts.join("/"))
 }
 
 /// Parses `<module name="Vendor_Module"/>` from a module.xml.

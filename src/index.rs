@@ -62,7 +62,7 @@ pub fn usages(root: &str) -> Option<Usages> {
     let json = host::storage::get(&key(USAGES_KEY, root)).ok().flatten()?;
     serde_json::from_str::<Usages>(&json)
         .ok()
-        .filter(|u| u.root == root)
+        .filter(|u| u.root == root && u.format == model::FORMAT)
 }
 
 /// Reads the layout, di.xml, events.xml and webapi.xml files and finds the event
@@ -83,6 +83,7 @@ pub fn build_usages(project: &host::Project, index: &ModuleIndex) -> Option<Usag
         }
     }
     let mut usages = Usages {
+        format: model::FORMAT,
         root: root.to_owned(),
         ..Default::default()
     };
@@ -116,6 +117,51 @@ pub fn build_usages(project: &host::Project, index: &ModuleIndex) -> Option<Usag
         save(USAGES_KEY, root, &json);
     }
     Some(usages)
+}
+
+/// Reads again the changed XML files, instead of everything `build_usages` does.
+pub fn update_usages(
+    project: &host::Project,
+    index: &ModuleIndex,
+    usages: &mut Usages,
+    changed: &[&String],
+) {
+    let relevant: Vec<_> = changed
+        .iter()
+        .filter(|p| !p.ends_with("/module.xml") && !p.ends_with(".php"))
+        .collect();
+    if relevant.is_empty() {
+        return;
+    }
+    // An open task raises the call budget from 5 s to 60 s.
+    let _task = host::begin_task("Indexing Magento", false);
+    for path in relevant {
+        usages.forget(path);
+        let Ok(xml) = project.read_file(path) else {
+            continue;
+        };
+        model::collect_usages(usages, path, &xml);
+        if !path.ends_with("/di.xml") {
+            continue;
+        }
+        let (_, plugins) = model::parse_di(&xml);
+        // Heirs are only added: a stale one matches no declared plugin.
+        for plugin in &plugins {
+            let target = &plugin.target;
+            let Some((_, text)) = read_class(index, project, target) else {
+                continue;
+            };
+            for (ancestor, _, _) in ancestors(index, project, &text) {
+                let heirs = usages.heirs.entry(ancestor).or_default();
+                if !heirs.contains(target) {
+                    heirs.push(target.clone());
+                }
+            }
+        }
+    }
+    if let Ok(json) = serde_json::to_string(usages) {
+        save(USAGES_KEY, &index.root, &json);
+    }
 }
 
 /// Source of the class `fqn`: its path and text.
@@ -192,7 +238,7 @@ pub fn stored(root: &str) -> Option<ModuleIndex> {
     let json = host::storage::get(&key(STORAGE_KEY, root)).ok().flatten()?;
     serde_json::from_str::<ModuleIndex>(&json)
         .ok()
-        .filter(|index| index.root == root)
+        .filter(|index| index.root == root && index.format == model::FORMAT)
 }
 
 /// Forces a rebuild and stores it.
@@ -216,6 +262,7 @@ pub fn reload(project: &host::Project, root: &str) -> ModuleIndex {
 
 fn build(project: &host::Project, root: &str) -> ModuleIndex {
     let mut index = ModuleIndex {
+        format: model::FORMAT,
         root: root.to_owned(),
         ..Default::default()
     };
@@ -247,7 +294,14 @@ fn build(project: &host::Project, root: &str) -> ModuleIndex {
         index.psr4 = model::parse_installed_json(&json, root);
     }
 
-    for path in project.find_files(DI_GLOB, FILE_LIMIT).unwrap_or_default() {
+    let mut di = project.find_files(DI_GLOB, FILE_LIMIT).unwrap_or_default();
+    // Magento's own preferences, outside any module.
+    di.extend(
+        project
+            .find_files("app/etc/**/di.xml", FILE_LIMIT)
+            .unwrap_or_default(),
+    );
+    for path in di {
         let Ok(xml) = project.read_file(&path) else {
             continue;
         };

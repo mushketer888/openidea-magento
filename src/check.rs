@@ -247,7 +247,7 @@ pub fn plugin_names(
                 .iter()
                 .chain(&usages.di)
                 .flat_map(|f| f.plugins.iter().map(move |p| (f.path.as_str(), p)))
-                .filter(|(_, p)| p.name == name)
+                .filter(|(_, p)| p.name == name && !p.plugin.is_empty())
         };
         let class = value(n.tag, "type").map(|t| t.value.trim_start_matches('\\'));
         let disabled = value(n.tag, "disabled").is_some_and(|d| d.value == "true");
@@ -335,12 +335,7 @@ pub fn observer_names(usages: &Usages, doc: &Document) -> Vec<Diagnostic> {
 /// Whether Magento can load both di.xml files at once: the same area, or one
 /// of them global.
 fn areas_meet(a: &str, b: &str) -> bool {
-    fn area(path: &str) -> &str {
-        path.rsplit_once("etc/")
-            .and_then(|(_, rest)| rest.split_once('/'))
-            .map_or("", |(area, _)| area)
-    }
-    let (a, b) = (area(a), area(b));
+    let (a, b) = (model::area(a), model::area(b));
     a.is_empty() || b.is_empty() || a == b
 }
 

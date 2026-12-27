@@ -37,12 +37,12 @@ pub fn xml_string_at(text: &str, offset: usize) -> Option<(String, usize, usize)
     let bytes = text.as_bytes();
     let mut start = None;
     let mut i = offset.min(bytes.len().saturating_sub(1));
-    while i > 0 && i + 64 > offset {
+    while i > 0 {
         if bytes[i] == b'"' || bytes[i] == b'\'' {
             start = Some(i);
             break;
         }
-        if bytes[i] == b'>' || bytes[i] == b'<' {
+        if matches!(bytes[i], b'>' | b'<' | b'\n') {
             break;
         }
         i -= 1;
@@ -121,11 +121,11 @@ pub fn php_parents(text: &str) -> Vec<String> {
     for raw in text.lines() {
         // A trailing comment would glue itself to the parent name.
         let line = raw.split("//").next().unwrap_or_default().trim();
-        if !header.is_empty()
-            || ["class ", "abstract class ", "final class ", "interface "]
-                .iter()
-                .any(|kw| line.starts_with(kw))
-        {
+        let declares = line
+            .split_whitespace()
+            .find(|word| !["abstract", "final", "readonly"].contains(word))
+            .is_some_and(|word| ["class", "interface", "enum"].contains(&word));
+        if !header.is_empty() || declares {
             header.push_str(line);
             header.push(' ');
         }
@@ -156,7 +156,7 @@ pub fn php_fqn(text: &str, name: &str) -> String {
         .split_once('\\')
         .map_or((name, None), |(h, t)| (h, Some(t)));
     for raw in text.lines() {
-        let line = raw.trim();
+        let line = raw.split("//").next().unwrap_or_default().trim();
         if let Some(rest) = line.strip_prefix("namespace ") {
             namespace = rest.trim_end_matches(';').trim();
         } else if let Some(rest) = line.strip_prefix("use ") {

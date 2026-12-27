@@ -56,6 +56,7 @@ Requires OpenIDEA 0.1.61 or newer.
     that is the preference of an interface) — a down-arrow to every class that
     overrides it, the winner first. With `app/etc/config.php` the module loaded
     last wins; the others are marked as ignored.
+  - A plugin switched off with `disabled="true"` gets no icon.
   - Methods declared as `@method` in a parent's docblock get the up-arrow too.
   - Arrows to or from an interface carry an "I".
   - A line leading both ways has one up-down icon with a single menu.
@@ -121,9 +122,9 @@ Index** button):
 
 - `project.read` — read project files and list them.
 - `storage` — cache the module index and the XML class usages, per project.
-- `events` — build both when a file is opened or focused, rebuild the module
-  index when `di.xml`, `module.xml` or `config.php` change, and refresh markers
-  after a save.
+- `events` — build both when a file is opened or focused, keep them current when
+  `di.xml`, `module.xml`, `config.php`, `events.xml`, `webapi.xml` or layout
+  files change under `app/`, and refresh markers after a save.
 
 No network, no processes, no file writes.
 
@@ -155,9 +156,13 @@ openidea-plugin pack . --key publisher.key --publisher <publisher>
   first. Arrows to or from an interface carry an "I".
 - ⚠️ A warning when two modules replace the same type with no `<sequence>`.
 - 🌐 Web API routes have their own icon.
-- 🔄 The index rebuilds itself when `di.xml`, `module.xml` or `config.php` change.
+- 🔄 The index updates itself when XML under `app/` or `config.php` changes.
 - 🐛 Fixed: icons and warnings silently not appearing on large files.
 - 🐛 Fixed: no marker on a `di.xml` tag spanning several lines.
+- 🐛 Fixed: class names longer than 64 characters or starting with `\`, plugins
+  switched off in another file, `app/etc/di.xml` preferences, `readonly`
+  classes and enums, commented-out tags, network paths.
+- 🐛 Fixed: a cancelled indexing started again by itself.
 - ❗ Requires OpenIDEA 0.1.61 or newer.
 
 ### 0.2.0

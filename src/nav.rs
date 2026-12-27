@@ -457,7 +457,8 @@ pub fn xml_markers(index: &ModuleIndex, doc: &Document) -> Vec<LineMarker> {
         return Vec::new();
     }
     let mut markers = Vec::new();
-    let lines: Vec<&str> = doc.text.lines().collect();
+    let text = without_comments(&doc.text);
+    let lines: Vec<&str> = text.lines().collect();
     for (line, raw) in lines.iter().enumerate() {
         let trimmed = raw.trim_start();
         if !(trimmed.starts_with("<preference") || trimmed.starts_with("<plugin")) {
@@ -481,6 +482,55 @@ pub fn xml_markers(index: &ModuleIndex, doc: &Document) -> Vec<LineMarker> {
     markers
 }
 
+/// `xml` with its comments emptied, the line numbers kept.
+fn without_comments(xml: &str) -> String {
+    let mut out = String::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find("<!--") {
+        out.push_str(&rest[..start]);
+        let end = rest[start..]
+            .find("-->")
+            .map_or(rest.len(), |i| start + i + 3);
+        out.extend(rest[start..end].chars().filter(|c| *c == '\n'));
+        rest = &rest[end..];
+    }
+    out + rest
+}
+
+/// Whether some di.xml switches off, for `class`, the plugin declared in `path`:
+/// a global one does, and one of the same area.
+fn switched_off(
+    project: &host::Project,
+    order: Option<&str>,
+    di: &[&model::DiFile],
+    path: &str,
+    plugin: &PluginDecl,
+    class: &str,
+) -> bool {
+    di.iter()
+        .filter(|f| ["", model::area(path)].contains(&model::area(&f.path)))
+        .any(|f| {
+            f.plugins.iter().any(|p| {
+                p.disabled
+                    && p.name == plugin.name
+                    && (p.target == plugin.target || p.target == class)
+            }) && load_rank(project, order, &f.path).is_some()
+        })
+}
+
+/// Load position of the module owning the di.xml at `path`; `None` for a
+/// disabled module. `order` is `app/etc/config.php`: without it all are equal.
+fn load_rank(project: &host::Project, order: Option<&str>, path: &str) -> Option<usize> {
+    let Some(order) = order else { return Some(0) };
+    let name = path
+        .split_once("/etc/")
+        .and_then(|(dir, _)| project.read_file(&format!("{dir}/etc/module.xml")).ok())
+        .and_then(|xml| model::parse_module_name(&xml));
+    // `app/etc/di.xml` belongs to no module and loads first.
+    let Some(name) = name else { return Some(0) };
+    model::load_rank(order, &name)
+}
+
 /// Markers in a PHP class: its di.xml declarations, and the plugins intercepting its methods.
 pub fn php_markers(
     index: &ModuleIndex,
@@ -495,6 +545,8 @@ pub fn php_markers(
         None => return Vec::new(),
     };
     let root = project.root().unwrap_or_default();
+    let order = project.read_file("app/etc/config.php").ok();
+    let order = order.as_deref();
     let Some(fqn) = model::fqn_of_path(index, &root, &doc.path) else {
         return Vec::new();
     };
@@ -555,7 +607,9 @@ pub fn php_markers(
                         target: Some(location(file.path.clone(), plugin.target_line)),
                     });
                 }
-                if let Some(location) = class_location(index, doc, &plugin.plugin) {
+                if !switched_off(&project, order, &di, &file.path, plugin, &fqn)
+                    && let Some(location) = class_location(index, doc, &plugin.plugin)
+                {
                     markers.push(LineMarker {
                         line,
                         icon: Some(PLUGIN_ICON.into()),
@@ -634,8 +688,13 @@ pub fn php_markers(
     }
     let mut plugins: Vec<&PluginDecl> = di
         .iter()
-        .flat_map(|file| &file.plugins)
-        .filter(|p| effective.contains(&p.target.as_str()) && !p.disabled)
+        .flat_map(|file| file.plugins.iter().map(move |p| (&file.path, p)))
+        .filter(|(path, p)| {
+            effective.contains(&p.target.as_str())
+                && !p.disabled
+                && !switched_off(&project, order, &di, path, p, &fqn)
+        })
+        .map(|(_, p)| p)
         .collect();
     plugins.sort_by_key(|p| p.sort_order);
     let classes: Vec<_> = plugins
@@ -709,7 +768,7 @@ pub fn php_markers(
             format!(" ({area})")
         };
         if !wins {
-            scope.push_str(" — ignored: another module loads later");
+            scope.push_str(" — ignored: another preference wins");
         }
         // Read the class and its ancestors once: a lookup per method would not
         // fit the 500 ms budget on a large interface.
@@ -818,17 +877,6 @@ fn preferred(
     fqn: &str,
 ) -> BTreeSet<(String, String, bool)> {
     let order = project.read_file("app/etc/config.php").ok();
-    // Position of an enabled module; `None` for a disabled one.
-    let rank = |path: &str| {
-        let Some(order) = &order else { return Some(0) };
-        let name = path
-            .split_once("/etc/")
-            .and_then(|(dir, _)| project.read_file(&format!("{dir}/etc/module.xml")).ok())
-            .and_then(|xml| model::parse_module_name(&xml));
-        // `app/etc/di.xml` belongs to no module and loads first.
-        let Some(name) = name else { return Some(0) };
-        model::load_rank(order, &name)
-    };
     let clean = |class: &str| class.trim_start_matches('\\').to_owned();
     // (area, from, to, rank)
     let mut all: Vec<(&str, String, String, usize)> = Vec::new();
@@ -841,14 +889,10 @@ fn preferred(
                 if !wanted.contains(&clean(&p.from)) {
                     continue;
                 }
-                let Some(rank) = rank(&file.path) else {
+                let Some(rank) = load_rank(project, order.as_deref(), &file.path) else {
                     continue;
                 };
-                let area = file
-                    .path
-                    .rsplit_once("/etc/")
-                    .and_then(|(_, rest)| rest.strip_suffix("/di.xml"))
-                    .unwrap_or("");
+                let area = model::area(&file.path);
                 next.push(clean(&p.to));
                 all.push((area, clean(&p.from), clean(&p.to), rank));
             }
@@ -870,7 +914,8 @@ fn preferred(
         found.into_iter().map(|p| p.2.clone()).collect()
     };
     let mut result = BTreeSet::new();
-    let areas: BTreeSet<&str> = all.iter().filter(|p| p.1 == fqn).map(|p| p.0).collect();
+    // Every area: one may only override a class further down the chain.
+    let areas: BTreeSet<&str> = all.iter().map(|p| p.0).collect();
     for area in areas {
         let mut classes = step(area, fqn);
         for _ in 0..5 {

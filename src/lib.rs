@@ -15,11 +15,16 @@ use openidea_plugin::{
 };
 use openidea_plugin::{Diagnostic, Location, Position, Range};
 use std::collections::HashMap;
+use std::rc::Rc;
 
 #[derive(Default)]
 pub struct MagentoPlugin {
     /// In-memory copy of the stored usages, so providers do not parse them again.
     usages: Option<model::Usages>,
+    /// The stored module index, parsed once until the next event.
+    index: Option<Rc<model::ModuleIndex>>,
+    /// The root whose indexing was cancelled: not started again by itself.
+    cancelled: Option<String>,
     /// Markers by document path, with the text they were computed from.
     markers: HashMap<String, (String, Vec<LineMarker>)>,
 }
@@ -31,11 +36,19 @@ impl Plugin for MagentoPlugin {
         host::subscribe(EventKind::FileOpened)?;
         host::subscribe(EventKind::EditorFocused)?;
         host::subscribe(EventKind::FileSaved)?;
-        // What the module index is built from, however it was changed.
+        // What the index and the usages are built from, however it was changed.
         host::subscribe_paths_with_options(
             "files-changed",
-            &SubscriptionOptions::new(["app/**/di.xml", "app/**/module.xml", "app/etc/config.php"])
-                .with_debounce_ms(500),
+            &SubscriptionOptions::new([
+                "app/**/di.xml",
+                "app/**/module.xml",
+                "app/etc/config.php",
+                "app/**/events.xml",
+                "app/**/webapi.xml",
+                "app/**/layout/*.xml",
+                "app/**/page_layout/*.xml",
+            ])
+            .with_debounce_ms(500),
         )?;
         Ok(())
     }
@@ -51,22 +64,46 @@ impl Plugin for MagentoPlugin {
         if events.iter().any(|e| matches!(e, Event::FileSaved(_))) {
             self.markers.clear();
         }
+        let paths: Vec<&String> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::FilesChanged(f) => Some(f),
+                _ => None,
+            })
+            .flat_map(|f| f.created.iter().chain(&f.modified).chain(&f.removed))
+            .collect();
         let changed = events.iter().any(|e| matches!(e, Event::FilesChanged(_)));
         // Providers only read what is built here.
-        let index = if changed {
+        let rebuild = paths.iter().any(|p| {
+            ["/di.xml", "/module.xml", "/config.php"]
+                .iter()
+                .any(|name| p.ends_with(name))
+        });
+        let index = if rebuild {
             Some(index::reload(&project, &root))
         } else {
             index::cached(&project, &root)
         };
+        self.index = None;
         let Some(index) = index else {
             return;
         };
-        let first = self.usages.as_ref().is_none_or(|u| u.root != root);
-        if first {
+        let mut loaded = false;
+        if self.usages.as_ref().is_none_or(|u| u.root != root)
+            && self.cancelled.as_ref() != Some(&root)
+        {
             self.usages = index::usages(&root).or_else(|| index::build_usages(&project, &index));
+            loaded = self.usages.is_some();
+            // Nothing in a Magento root: the task was cancelled.
+            if !loaded && model::is_magento_root(|rel| project.exists(rel).unwrap_or(false)) {
+                self.cancelled = Some(root.clone());
+            }
+        }
+        if let Some(usages) = self.usages.as_mut().filter(|u| u.root == root) {
+            index::update_usages(&project, &index, usages, &paths);
         }
         // The IDE keeps a tab's markers until told they are stale.
-        if first || changed {
+        if loaded || changed {
             self.markers.clear();
             let _ = project.refresh_line_markers(None);
         }
@@ -89,6 +126,17 @@ impl Plugin for MagentoPlugin {
                 text,
             });
         }
+        // The IDE skips a marker request that waited over 50 ms for this call,
+        // and does not repeat it by itself.
+        if self.usages.as_ref().is_some_and(|u| u.root == root) {
+            for event in events {
+                if let Event::FileOpened(path) | Event::EditorFocused(Some(path)) = event
+                    && path.ends_with(".php")
+                {
+                    refresh_markers(&project, path);
+                }
+            }
+        }
     }
 
     fn run_command(
@@ -104,7 +152,8 @@ impl Plugin for MagentoPlugin {
                     .ok_or_else(|| Error::Failed("open a Magento project first".into()))?;
                 let root = project.root()?;
                 let index = index::reload(&project, &root);
-                self.usages = index::build_usages(&project, &index);
+                self.index = None;
+                self.reindexed(index::build_usages(&project, &index), &root);
                 self.markers.clear();
                 let _ = project.refresh_line_markers(None);
                 let mut report = format!(
@@ -160,7 +209,7 @@ impl Providers for MagentoPlugin {
             return Vec::new();
         };
         let start = Position::new(at.line, at.character.saturating_sub(typed.len() as u32));
-        let Some(root) = self.index(doc).map(|i| i.root) else {
+        let Some(root) = self.index(doc).map(|i| i.root.clone()) else {
             return Vec::new();
         };
         let Some(usages) = self.usages(&root) else {
@@ -223,9 +272,26 @@ impl Providers for MagentoPlugin {
         // The IDE silently drops an answer that takes over 50 ms. Asked again, it
         // gets this one from the cache, which asks for nothing more.
         if let Some(project) = host::project_of(&doc.path) {
-            let _ = project.refresh_line_markers(Some(&doc.path));
+            refresh_markers(&project, &doc.path);
         }
         markers
+    }
+}
+
+/// Has the IDE ask for the markers of the file at the absolute `path` again.
+fn refresh_markers(project: &host::Project, path: &str) {
+    // The host only takes a path relative to the project.
+    let relative = project
+        .root()
+        .ok()
+        .and_then(|root| Some(path.strip_prefix(&root)?.trim_start_matches('/').to_owned()));
+    if let Some(relative) = relative
+        && let Err(error) = project.refresh_line_markers(Some(&relative))
+    {
+        host::log(
+            openidea_plugin::LogLevel::Warn,
+            &format!("refreshing the markers of {relative} failed: {error}"),
+        );
     }
 }
 
@@ -235,6 +301,13 @@ impl DiagnosticsProvider for MagentoPlugin {
         // published stays, so nothing is returned as well.
         let found = self.inspect(doc);
         let _ = host::publish_diagnostics(&doc.path, &found);
+        // Checking an XML file may take long enough to have its markers skipped.
+        if doc.path.ends_with(".xml")
+            && self.usages.is_some()
+            && let Some(project) = host::project_of(&doc.path)
+        {
+            refresh_markers(&project, &doc.path);
+        }
         Vec::new()
     }
 }
@@ -258,6 +331,12 @@ impl MagentoPlugin {
 }
 
 impl MagentoPlugin {
+    /// Takes the result of the Reload command; none means it was cancelled.
+    fn reindexed(&mut self, usages: Option<model::Usages>, root: &str) {
+        self.cancelled = usages.is_none().then(|| root.to_owned());
+        self.usages = usages;
+    }
+
     /// The usages of `root`, loaded from storage once.
     fn usages(&mut self, root: &str) -> Option<&model::Usages> {
         if self.usages.as_ref().is_none_or(|u| u.root != root) {
@@ -267,10 +346,13 @@ impl MagentoPlugin {
     }
 
     /// The document's project index, once an event or the command built it.
-    fn index(&self, doc: &Document) -> Option<model::ModuleIndex> {
+    fn index(&mut self, doc: &Document) -> Option<Rc<model::ModuleIndex>> {
         let project = openidea_plugin::host::project_of(&doc.path)?;
         let root = project.root().ok()?;
-        index::stored(&root)
+        if self.index.as_ref().is_none_or(|i| i.root != root) {
+            self.index = index::stored(&root).map(Rc::new);
+        }
+        self.index.clone()
     }
 }
 
@@ -841,7 +923,7 @@ mod tests {
         );
         let before = mock.line_marker_refreshes().len();
         plugin.handle_events(
-            &[Event::FilesChanged(Default::default())],
+            &[changed("/project/app/code/Acme/New/etc/di.xml")],
             &mock.invocation(),
         );
         assert_eq!(mock.line_marker_refreshes().len(), before + 1);
@@ -894,7 +976,7 @@ mod tests {
             "a cached answer asks again"
         );
         plugin.handle_events(
-            &[Event::FilesChanged(Default::default())],
+            &[changed("/project/app/code/Acme/New/etc/di.xml")],
             &mock.invocation(),
         );
         assert!(plugin.markers.is_empty());
@@ -1311,5 +1393,336 @@ mod tests {
             markers.iter().any(|m| m.target.as_ref().unwrap().path
                 == "/project/app/code/Acme/Shop/Plugin/Price.php")
         );
+    }
+
+    #[test]
+    fn a_long_class_name_is_clickable_anywhere() {
+        let mock = workspace();
+        let long =
+            "Acme\\Shop\\Model\\ResourceModel\\Product\\Indexer\\Eav\\Something\\VeryLongClassName";
+        assert!(long.len() > 64);
+        mock.add_file(
+            &format!("app/code/{}.php", long.replace('\\', "/")),
+            "<?php\nclass VeryLongClassName {}\n",
+        );
+        let xml = format!("<config>\n<preference for=\"A\\B\" type=\"{long}\"/>\n</config>");
+        let doc = document("/project/app/code/Acme/Shop/etc/di.xml", "xml", &xml);
+        let col = xml.lines().nth(1).unwrap().find("VeryLong").unwrap() as u32;
+        let mut p = indexed(&mock);
+        assert_eq!(
+            p.definition(&doc, Position::new(1, col - 50)).len(),
+            1,
+            "near start"
+        );
+        assert_eq!(
+            p.definition(&doc, Position::new(1, col + 4)).len(),
+            1,
+            "on short name"
+        );
+    }
+
+    #[test]
+    fn a_leading_backslash_is_the_same_class() {
+        let mock = workspace();
+        let xml = "<config>\n<preference for=\"\\A\\B\" type=\"\\Acme\\Shop\\Model\\Product\"/>\n</config>";
+        let doc = document("/project/app/code/Acme/Shop/etc/di.xml", "xml", xml);
+        let mut p = indexed(&mock);
+        let d = p.definition(&doc, Position::new(1, 50)).len();
+        let m = p.line_markers(&doc).len();
+        assert_eq!((d, m), (1, 1), "definition, marker");
+    }
+
+    #[test]
+    fn a_leading_backslash_keeps_plugin_markers() {
+        let mock = workspace();
+        mock.add_file("app/code/Acme/Shop/etc/di.xml", "<config><type name=\"\\Acme\\Shop\\Model\\Product\"><plugin name=\"p\" type=\"\\Acme\\Shop\\Plugin\\Price\"/></type></config>");
+        let mut p = indexed(&mock);
+        p.handle_events(&[], &mock.invocation());
+        let php = "<?php\nnamespace Acme\\Shop\\Model;\nclass Product {\n    public function execute() {}\n}\n";
+        let m = p.line_markers(&document(
+            "/project/app/code/Acme/Shop/Model/Product.php",
+            "php",
+            php,
+        ));
+        assert!(m.iter().any(|m| m.line == 3), "{m:?}");
+    }
+
+    #[test]
+    fn app_etc_preferences_lead_down() {
+        let mock = workspace();
+        let iface = "<?php\nnamespace Acme\\Shop\\Model;\ninterface Req {\n    public function execute();\n}\n";
+        mock.add_file("app/code/Acme/Shop/Model/Req.php", iface);
+        mock.add_file("app/etc/di.xml", "<config><preference for=\"Acme\\Shop\\Model\\Req\" type=\"Acme\\Shop\\Model\\Product\"/></config>");
+        let mut p = indexed(&mock);
+        p.handle_events(&[], &mock.invocation());
+        let m = p.line_markers(&document(
+            "/project/app/code/Acme/Shop/Model/Req.php",
+            "php",
+            iface,
+        ));
+        assert!(
+            m.iter()
+                .any(|m| m.icon.as_deref() == Some("icons/down-i.svg")),
+            "{m:?}"
+        );
+    }
+
+    #[test]
+    fn a_changed_xml_replaces_what_it_declared() {
+        let mock = workspace();
+        let mut p = indexed(&mock);
+        p.handle_events(&[], &mock.invocation());
+        mock.add_file("app/code/Acme/Shop/etc/di.xml", "<config>\n\n\n\n  <preference for=\"Magento\\Catalog\\Model\\Product\" type=\"Acme\\Shop\\Model\\Product\"/>\n  <virtualType name=\"Acme\\Shop\\NewVirtual\" type=\"Acme\\Shop\\Model\\Product\"/></config>");
+        let changed = openidea_plugin::FilesChanged {
+            modified: vec!["/project/app/code/Acme/Shop/etc/di.xml".into()],
+            ..Default::default()
+        };
+        p.handle_events(&[Event::FilesChanged(changed)], &mock.invocation());
+        let php = "<?php\nnamespace Acme\\Shop\\Model;\nclass Product {\n}\n";
+        let m = p.line_markers(&document(
+            "/project/app/code/Acme/Shop/Model/Product.php",
+            "php",
+            php,
+        ));
+        let l: Vec<_> = m
+            .iter()
+            .map(|m| {
+                (
+                    m.tooltip.clone(),
+                    m.target.as_ref().unwrap().range.start.line,
+                )
+            })
+            .collect();
+        let other = document(
+            "/project/app/code/Acme/Shop/etc/frontend/di.xml",
+            "xml",
+            "<config><type name=\"Acme\\Shop\\NewVirtual\"/></config>",
+        );
+        let w: Vec<_> = p.inspect(&other).into_iter().map(|d| d.message).collect();
+        assert!(
+            w.is_empty() && l.iter().all(|(_, n)| *n >= 4),
+            "warnings {w:?}\nmarkers {l:?}"
+        );
+    }
+
+    #[test]
+    fn a_plugin_disabled_elsewhere_has_no_icon() {
+        let mock = workspace();
+        mock.add_file("app/code/Acme/Off/etc/di.xml", "<config><type name=\"Magento\\Catalog\\Model\\Product\"><plugin name=\"acme.price\" disabled=\"true\"/></type></config>");
+        let mut p = indexed(&mock);
+        p.handle_events(&[], &mock.invocation());
+        let php = "<?php\nnamespace Acme\\Shop\\Model;\nclass Product {\n    public function execute() {}\n}\n";
+        let m = p.line_markers(&document(
+            "/project/app/code/Acme/Shop/Model/Product.php",
+            "php",
+            php,
+        ));
+        assert!(
+            !m.iter()
+                .any(|m| m.icon.as_deref() == Some("icons/plugin.svg")),
+            "{m:?}"
+        );
+    }
+
+    #[test]
+    fn an_area_chain_is_not_called_ignored() {
+        let mock = workspace();
+        let iface = "<?php\nnamespace Acme\\Shop\\Model;\ninterface Req {\n    public function execute();\n}\n";
+        mock.add_file("app/code/Acme/Shop/Model/Req.php", iface);
+        mock.add_file("app/code/Acme/Shop/Model/Two.php", "<?php\nnamespace Acme\\Shop\\Model;\nclass Two {\n    public function execute() {}\n}\n");
+        mock.add_file("app/code/Acme/Shop/etc/di.xml", "<config><preference for=\"Acme\\Shop\\Model\\Req\" type=\"Acme\\Shop\\Model\\Product\"/></config>");
+        mock.add_file("app/code/Acme/Shop/etc/frontend/di.xml", "<config><preference for=\"Acme\\Shop\\Model\\Product\" type=\"Acme\\Shop\\Model\\Two\"/></config>");
+        let mut p = indexed(&mock);
+        let m = p.line_markers(&document(
+            "/project/app/code/Acme/Shop/Model/Req.php",
+            "php",
+            iface,
+        ));
+        assert!(!m.iter().any(|m| m.tooltip.contains("ignored")), "{m:?}");
+    }
+
+    #[test]
+    fn other_projects_are_not_refreshed() {
+        let mock = MockHost::install().with_capabilities(&["project.read", "storage", "events"]);
+        let mut p = MagentoPlugin::default();
+        for _ in 0..5 {
+            p.handle_events(
+                &[Event::EditorFocused(Some("/project/a.php".into()))],
+                &mock.invocation(),
+            );
+        }
+        assert!(
+            mock.line_marker_refreshes().len() <= 1,
+            "{}",
+            mock.line_marker_refreshes().len()
+        );
+    }
+
+    #[test]
+    fn readonly_classes_and_enums_have_parents() {
+        for h in [
+            "readonly class A extends B {",
+            "final readonly class A extends B {",
+            "enum A: int implements B {",
+        ] {
+            assert_eq!(
+                text::php_parents(&format!("<?php\nnamespace N;\n{h}\n}}\n")),
+                ["N\\B"],
+                "{h}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_comment_after_use_is_ignored() {
+        assert_eq!(
+            text::php_fqn("<?php\nnamespace N;\nuse X\\Y; // why\n", "Y"),
+            "X\\Y"
+        );
+    }
+
+    #[test]
+    fn network_paths_keep_both_slashes() {
+        let v = model::parse_installed_json(
+            r#"{"packages":[{"name":"a/b","install-path":"../a/b","autoload":{"psr-4":{"A\\":""}}}]}"#,
+            "//wsl.localhost/Ubuntu/www",
+        );
+        assert_eq!(v[0].base, "//wsl.localhost/Ubuntu/www/vendor/a/b");
+    }
+
+    #[test]
+    fn cancelled_indexing_waits_for_the_reload_command() {
+        let mock = workspace();
+        let mut p = MagentoPlugin {
+            cancelled: Some("/project".into()),
+            ..Default::default()
+        };
+        p.handle_events(&[], &mock.invocation());
+        assert!(index::usages("/project").is_none());
+        p.run_command("reload-index", &mock.invocation(), None)
+            .unwrap();
+        assert!(index::usages("/project").is_some() && p.cancelled.is_none());
+    }
+
+    #[test]
+    fn a_commented_preference_has_no_marker() {
+        let mock = workspace();
+        let xml = "<config>\n<!--\n<preference for=\"A\\B\" type=\"Acme\\Shop\\Model\\Product\"/>\n-->\n<preference for=\"A\\B\" type=\"Acme\\Shop\\Model\\Product\"/>\n</config>";
+        let doc = document("/project/app/code/Acme/Shop/etc/di.xml", "xml", xml);
+        let lines: Vec<_> = indexed(&mock)
+            .line_markers(&doc)
+            .iter()
+            .map(|m| m.line)
+            .collect();
+        assert_eq!(lines, [4]);
+    }
+
+    #[test]
+    fn an_index_of_an_older_format_is_built_again() {
+        let mock = workspace();
+        host::storage::set(
+            "magento.index:/project",
+            r#"{"root":"/project","modules":[],"psr4":[],"di":[]}"#,
+        )
+        .unwrap();
+        assert!(index::stored("/project").is_none());
+        indexed(&mock);
+        assert!(index::stored("/project").is_some());
+    }
+
+    fn changed(path: &str) -> Event {
+        Event::FilesChanged(openidea_plugin::FilesChanged {
+            modified: vec![path.into()],
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn indexing_cancelled_from_the_command_does_not_restart() {
+        let mock = workspace();
+        let mut p = MagentoPlugin::default();
+        // Not a Magento root for the moment: the build gives nothing, as a cancelled one.
+        p.reindexed(None, "/project");
+        p.handle_events(&[], &mock.invocation());
+        assert!(index::usages("/project").is_none());
+    }
+
+    #[test]
+    fn a_disabled_module_switches_no_plugin_off() {
+        let mock = workspace();
+        mock.add_file(
+            "app/code/Acme/Off/etc/module.xml",
+            "<config><module name=\"Acme_Off\"/></config>",
+        );
+        mock.add_file("app/code/Acme/Off/etc/di.xml", "<config><type name=\"Magento\\Catalog\\Model\\Product\"><plugin name=\"acme.price\" disabled=\"true\"/></type></config>");
+        let php = "<?php\nnamespace Acme\\Shop\\Model;\nclass Product {\n    public function execute() {}\n}\n";
+        let doc = document("/project/app/code/Acme/Shop/Model/Product.php", "php", php);
+        for (enabled, shown) in [(1, false), (0, true)] {
+            mock.add_file("app/etc/config.php", &format!("<?php\nreturn ['modules' => [\n 'Acme_Shop' => 1,\n 'Acme_Off' => {enabled},\n]];\n"));
+            let markers = indexed(&mock).line_markers(&doc);
+            let found = markers
+                .iter()
+                .any(|m| m.icon.as_deref() == Some("icons/plugin.svg"));
+            assert_eq!(found, shown, "enabled={enabled} {markers:?}");
+        }
+    }
+
+    #[test]
+    fn a_layout_change_updates_usages_but_not_the_module_index() {
+        let mock = workspace();
+        let mut p = indexed(&mock);
+        p.handle_events(&[], &mock.invocation());
+        mock.add_file(
+            "app/code/Acme/New/etc/di.xml",
+            "<config><preference for=\"A\\B\" type=\"C\\D\"/></config>",
+        );
+        let layout = "/project/app/code/Acme/Shop/view/frontend/layout/x.xml";
+        mock.add_file(layout, "<page><block name=\"new.block\"/></page>");
+        p.handle_events(&[changed(layout)], &mock.invocation());
+        assert!(p.usages.as_ref().unwrap().blocks.contains_key("new.block"));
+        assert_eq!(index::stored("/project").unwrap().di.len(), 1);
+    }
+
+    #[test]
+    fn a_virtual_type_name_may_start_with_a_backslash() {
+        let mock = workspace();
+        mock.add_file("app/code/Acme/Shop/etc/di.xml", "<config><virtualType name=\"\\Acme\\Shop\\Virt\" type=\"Acme\\Shop\\Model\\Product\"/></config>");
+        let mut p = indexed(&mock);
+        p.handle_events(&[], &mock.invocation());
+        let other = document(
+            "/project/app/code/Acme/Shop/etc/frontend/di.xml",
+            "xml",
+            "<config><type name=\"Acme\\Shop\\Virt\"/></config>",
+        );
+        assert!(p.inspect(&other).is_empty());
+    }
+
+    #[test]
+    fn a_busy_plugin_asks_for_the_markers_the_ide_skipped() {
+        let mock = workspace();
+        let mut p = indexed(&mock);
+        p.handle_events(&[], &mock.invocation());
+        for name in ["Model/Product.php", "etc/di.xml"] {
+            let path = format!("/project/app/code/Acme/Shop/{name}");
+            let asked = mock.line_marker_refreshes().len();
+            p.handle_events(&[Event::FileOpened(path)], &mock.invocation());
+            assert!(mock.line_marker_refreshes().len() > asked, "{name}");
+        }
+        let asked = mock.line_marker_refreshes().len();
+        p.diagnostics(&document(
+            "/project/app/code/Acme/Shop/etc/di.xml",
+            "xml",
+            DI,
+        ));
+        assert!(mock.line_marker_refreshes().len() > asked, "after a check");
+        // The IDE refuses absolute paths; the mock does not.
+        p.line_markers(&document(
+            "/project/app/code/Acme/Shop/etc/di.xml",
+            "xml",
+            DI,
+        ));
+        for (_, path) in mock.line_marker_refreshes() {
+            assert!(path.is_none_or(|p| p.starts_with("app/")));
+        }
     }
 }
