@@ -143,6 +143,15 @@ The plug icon on an intercepted method lists every handler:
 
 ## 📝 Changelog
 
+### 0.1.2
+
+- 🏭 `…Factory` and `…\Proxy` open the class they are generated from.
+- 🔤 Class names between tags (`xsi:type="object"`, `source_model`) are clickable.
+- 📁 Module names in `<sequence>` and `routes.xml` open `module.xml`.
+- 🧩 A virtual type name opens its `<virtualType>`.
+- 👯 Warnings for disabling an unknown plugin or reusing a plugin name.
+- ⚙️ Missing model classes in `system.xml` are reported.
+
 ### 0.1.1
 
 - 🎨 `Vendor_Module::path.phtml` opens the template file.
