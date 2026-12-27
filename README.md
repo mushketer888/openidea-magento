@@ -2,7 +2,7 @@
 
 Magento 2 / Adobe Commerce / Mage-OS development support for [OpenIDEA](https://github.com/l0ng-ai/openidea).
 
-## Features (0.1.0)
+## ✨ Features
 
 - **Project detection** — a folder is a Magento root when it has
   `vendor/magento/framework`, `vendor/mage-os/framework` or
@@ -42,14 +42,14 @@ Magento 2 / Adobe Commerce / Mage-OS development support for [OpenIDEA](https://
     Index** rebuilds it.
   - In a plugin class — the class line points to its `<plugin>` declaration, and
     each `before`/`around`/`after<Method>` handler points to the intercepted
-    method (methods declared in the target class itself, not inherited ones).
+    method, whether the target declares it or inherits it.
   - In `di.xml` — markers on `<preference>`/`<plugin>` lines open the class.
 
 ## Setup: include `vendor/`
 
 Magento git-ignores `vendor/`, and OpenIDEA shows plugins no git-ignored files.
-Without the step below, the class-line XML list and the `events.xml` navigation
-only see `app/`.
+Without the step below, the class-line XML list, plugins and Web API routes from
+packages and the `events.xml` navigation only see `app/`.
 
 1. Create a `.ignore` file in the project root with this line:
 
@@ -133,6 +133,24 @@ A plugin handler has a gutter icon that opens the intercepted method:
 The plug icon on an intercepted method lists every handler:
 
 ![Plugin handlers of logout()](screenshots/plugin-handlers-chooser.png)
+
+## 📝 Changelog
+
+### 0.1.1
+
+- 🎨 `Vendor_Module::path.phtml` opens the template file.
+- 🎯 `method="…"` in `webapi.xml`, `crontab.xml` and observers opens the method.
+- 📦 Plugins declared in `vendor/` get gutter icons.
+- 🧬 Plugins of parent classes and interfaces are shown too.
+- 🌐 Service methods link to their `webapi.xml` route.
+- 🧱 `referenceBlock`, `referenceContainer` and `<update handle>` in layout.
+- ⚡ Event name completion in `events.xml`.
+- 🔍 Warnings for `cacheable="false"`, unknown classes and wrong module names.
+
+### 0.1.0
+
+- 🚀 Initial release: project detection, module index, `di.xml` and `events.xml`
+  navigation, gutter icons, settings page.
 
 ## License
 

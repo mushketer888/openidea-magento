@@ -1,10 +1,10 @@
 id = "mushketer888.magento"
 name = "Magento"
-version = "0.1.0"
-description = "Magento 2 / Adobe Commerce navigation: jump between PHP classes and di.xml, layout XML and events.xml, with gutter icons for XML usages, plugins and intercepted methods."
+version = "0.1.1"
+description = "Magento 2 / Adobe Commerce navigation: jump between PHP classes, di.xml, layout, events.xml, webapi.xml and templates, with gutter icons for plugins, event name completion and basic inspections."
 authors = ["mushketer888 <mushketer888@gmail.com>"]
 license = "Apache-2.0"
-change-notes = "0.1.0 — Initial release: Magento project detection; click-through from di.xml and events.xml to PHP and back; gutter icons for XML usages, plugins and intercepted methods; settings page with index reload."
+change-notes = "0.1.1 — Templates and method= navigation; plugins from vendor/ and inherited plugins; Web API routes on service methods; layout references and update handles; event name completion; warnings for cacheable=\"false\", unknown classes and wrong module names.\n\n0.1.0 — Initial release: Magento project detection; click-through from di.xml and events.xml to PHP and back; gutter icons for XML usages, plugins and intercepted methods; settings page with index reload."
 categories = ["frameworks"]
 engines.openidea = "^1.4"
 icon = "icon.svg"
