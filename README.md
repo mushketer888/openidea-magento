@@ -121,26 +121,6 @@ openidea-plugin check .                     # manifest + package validation
 openidea-plugin pack . --key publisher.key --publisher <publisher>
 ```
 
-## Screenshots
-
-All XML usages of a class, from the gutter icon on its `class` line:
-
-![XML usages of a PHP class](screenshots/class-xml-usages.png)
-
-Click on an event name in `dispatch()` to list the `events.xml` subscribing to it:
-
-![events.xml observers of customer_logout](screenshots/event-observers.png)
-
-![Observer chooser, closer view](screenshots/event-observers-chooser.png)
-
-A plugin handler has a gutter icon that opens the intercepted method:
-
-![Method icon on a plugin handler](screenshots/plugin-method-marker.png)
-
-The plug icon on an intercepted method lists every handler:
-
-![Plugin handlers of logout()](screenshots/plugin-handlers-chooser.png)
-
 ## 📝 Changelog
 
 ### 0.1.2
