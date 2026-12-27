@@ -1,12 +1,12 @@
 id = "mushketer888.magento"
 name = "Magento"
-version = "0.2.0"
-description = "Magento 2 / Adobe Commerce navigation: jump between PHP classes, di.xml, layout, events.xml, webapi.xml and templates, with gutter icons for plugins, event name completion and basic inspections."
+version = "0.3.0"
+description = "Magento 2 / Adobe Commerce navigation: jump between PHP classes, di.xml, layout, events.xml, webapi.xml and templates, with gutter icons for plugins, overrides and preferences, event name completion and basic inspections."
 authors = ["mushketer888 <mushketer888@gmail.com>"]
 license = "Apache-2.0"
-change-notes = "0.2.0 — Each project keeps its own index, so two Magento projects no longer overwrite each other and another project cannot remove it; providers no longer scan the project, which could time out and stop the plugin; you are told when index storage is full. Observer names are clickable with a warning for disabling an unknown one; method= completion; methods missing from an interface open in the class di.xml prefers.\n\n0.1.2 — Factory and Proxy names, classes written between tags, module names and virtual types are clickable; warnings for disabling an unknown plugin or reusing a plugin name; system.xml model classes are checked.\n\n0.1.1 — Templates and method= navigation; plugins from vendor/ and inherited plugins; Web API routes on service methods; layout references and update handles; event name completion; warnings for cacheable=\"false\", unknown classes and wrong module names.\n\n0.1.0 — Initial release: Magento project detection; click-through from di.xml and events.xml to PHP and back; gutter icons for XML usages, plugins and intercepted methods; settings page with index reload."
+change-notes = "0.3.0 — Up and down arrows between a method, the declarations it overrides and the preference classes that replace it, marked with an I for interfaces; a warning when two modules compete for one preference; its own icon for Web API routes; the index rebuilds itself when di.xml, module.xml or config.php change; fixed icons and warnings that silently did not appear on large files, and di.xml markers for tags spanning lines. Requires OpenIDEA 0.1.61 or newer.\n\n0.2.0 — Each project keeps its own index, so two Magento projects no longer overwrite each other and another project cannot remove it; providers no longer scan the project, which could time out and stop the plugin; you are told when index storage is full. Observer names are clickable with a warning for disabling an unknown one; method= completion; methods missing from an interface open in the class di.xml prefers.\n\n0.1.2 — Factory and Proxy names, classes written between tags, module names and virtual types are clickable; warnings for disabling an unknown plugin or reusing a plugin name; system.xml model classes are checked.\n\n0.1.1 — Templates and method= navigation; plugins from vendor/ and inherited plugins; Web API routes on service methods; layout references and update handles; event name completion; warnings for cacheable=\"false\", unknown classes and wrong module names.\n\n0.1.0 — Initial release: Magento project detection; click-through from di.xml and events.xml to PHP and back; gutter icons for XML usages, plugins and intercepted methods; settings page with index reload."
 categories = ["frameworks"]
-engines.openidea = "^1.4"
+engines.openidea = "^1.24"
 icon = "icon.svg"
 wasm = "dist/plugin.wasm"
 activation = ["on-language:xml", "on-language:php"]
@@ -45,6 +45,34 @@ icon = "icons/method.svg"
 [[contributes.markerIcons]]
 id = "plugin"
 icon = "icons/plugin.svg"
+
+[[contributes.markerIcons]]
+id = "up"
+icon = "icons/up.svg"
+
+[[contributes.markerIcons]]
+id = "down"
+icon = "icons/down.svg"
+
+[[contributes.markerIcons]]
+id = "updown"
+icon = "icons/updown.svg"
+
+[[contributes.markerIcons]]
+id = "up-i"
+icon = "icons/up-i.svg"
+
+[[contributes.markerIcons]]
+id = "down-i"
+icon = "icons/down-i.svg"
+
+[[contributes.markerIcons]]
+id = "updown-i"
+icon = "icons/updown-i.svg"
+
+[[contributes.markerIcons]]
+id = "webapi"
+icon = "icons/webapi.svg"
 
 [[contributes.providers]]
 kinds = ["definition", "line-markers", "completion", "diagnostics"]

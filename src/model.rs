@@ -520,6 +520,14 @@ pub fn parse_module_name(xml: &str) -> Option<String> {
     }
 }
 
+/// Position of an enabled module in `app/etc/config.php`; `None` for a disabled
+/// or unlisted one. A later module overrides an earlier one.
+pub fn load_rank(config: &str, module: &str) -> Option<usize> {
+    let at = config.find(&format!("'{module}' =>"))?;
+    let value = config[at..].split_once("=>")?.1.trim_start();
+    value.starts_with('1').then_some(at + 1)
+}
+
 /// Class FQN from a file path, using the index (PSR-4 reverse lookup + app/code).
 pub fn fqn_of_path(index: &ModuleIndex, root: &str, path: &str) -> Option<String> {
     let root = root.trim_end_matches(['/', '\\']);
@@ -643,8 +651,12 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            fqn_of_path(&index, "/srv/magento", "/srv/magento/vendor/acme/shop/src/A/B.php")
-                .as_deref(),
+            fqn_of_path(
+                &index,
+                "/srv/magento",
+                "/srv/magento/vendor/acme/shop/src/A/B.php"
+            )
+            .as_deref(),
             Some("Acme\\Shop\\A\\B")
         );
     }

@@ -63,10 +63,12 @@ pub fn xml_string_at(text: &str, offset: usize) -> Option<(String, usize, usize)
 /// works in attributes, element text and PHP strings alike.
 pub fn path_token_at(text: &str, offset: usize) -> &str {
     let part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '.' | '/' | '-');
-    let start = text[..offset]
-        .rfind(|c| !part(c))
-        .map_or(0, |i| i + text[i..].chars().next().map_or(1, char::len_utf8));
-    let end = text[offset..].find(|c| !part(c)).map_or(text.len(), |i| offset + i);
+    let start = text[..offset].rfind(|c| !part(c)).map_or(0, |i| {
+        i + text[i..].chars().next().map_or(1, char::len_utf8)
+    });
+    let end = text[offset..]
+        .find(|c| !part(c))
+        .map_or(text.len(), |i| offset + i);
     &text[start..end]
 }
 
@@ -100,11 +102,25 @@ pub fn php_methods(text: &str) -> Vec<(String, u32)> {
     out
 }
 
+/// Methods a class declares only in its docblock: `@method string getLabel()`.
+pub fn doc_methods(text: &str) -> Vec<(String, u32)> {
+    text.lines()
+        .enumerate()
+        .filter_map(|(line, raw)| {
+            let tag = raw.trim_start().strip_prefix("* @method ")?;
+            let before = tag.split_once('(')?.0;
+            let name = before.split_whitespace().next_back()?;
+            Some((name.to_owned(), line as u32))
+        })
+        .collect()
+}
+
 /// FQNs that the file's class or interface `extends` and `implements`.
 pub fn php_parents(text: &str) -> Vec<String> {
     let mut header = String::new();
     for raw in text.lines() {
-        let line = raw.trim();
+        // A trailing comment would glue itself to the parent name.
+        let line = raw.split("//").next().unwrap_or_default().trim();
         if !header.is_empty()
             || ["class ", "abstract class ", "final class ", "interface "]
                 .iter()
@@ -136,7 +152,9 @@ pub fn php_fqn(text: &str, name: &str) -> String {
         return absolute.to_owned();
     }
     let mut namespace = "";
-    let (head, tail) = name.split_once('\\').map_or((name, None), |(h, t)| (h, Some(t)));
+    let (head, tail) = name
+        .split_once('\\')
+        .map_or((name, None), |(h, t)| (h, Some(t)));
     for raw in text.lines() {
         let line = raw.trim();
         if let Some(rest) = line.strip_prefix("namespace ") {
@@ -196,6 +214,12 @@ mod tests {
             php_parents(php),
             ["X\\Y", "X\\Api\\SaveInterface", "A\\B\\Local", "Q\\R"]
         );
+    }
+
+    #[test]
+    fn a_comment_in_the_class_header_is_not_a_parent() {
+        let text = "<?php\nnamespace A;\nclass B extends \\C\\D//\\E\\F\n{\n}\n";
+        assert_eq!(php_parents(text), ["C\\D"]);
     }
 
     #[test]

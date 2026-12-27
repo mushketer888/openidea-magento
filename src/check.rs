@@ -103,6 +103,115 @@ pub fn unknown_classes(
         .collect()
 }
 
+/// The module owning `di_path` and the modules its `<sequence>` names; `None`
+/// for `app/etc/di.xml`, which belongs to no module.
+fn module_of(project: &host::Project, di_path: &str) -> Option<(String, Vec<String>)> {
+    let (dir, _) = di_path.split_once("/etc/")?;
+    module_xml(project, dir)
+}
+
+fn module_xml(project: &host::Project, dir: &str) -> Option<(String, Vec<String>)> {
+    let xml = project.read_file(&format!("{dir}/etc/module.xml")).ok()?;
+    let mut names = xml_names(&xml)
+        .into_iter()
+        .filter(|n| n.element == "module" && n.attribute == "name")
+        .map(|n| n.value);
+    Some((names.next()?, names.collect()))
+}
+
+/// Whether `from` loads after `to` because of `<sequence>`, directly or not.
+// ponytail: only app/code modules are followed past the first step.
+fn follows(project: &host::Project, index: &ModuleIndex, from: &[String], to: &str) -> bool {
+    let mut queue = from.to_vec();
+    let mut next = 0;
+    while next < queue.len() && next < 50 {
+        if queue[next] == to {
+            return true;
+        }
+        if let Some(module) = index.modules.iter().find(|m| m.name == queue[next])
+            && let Some((_, sequence)) = module_xml(project, &module.dir)
+        {
+            for name in sequence {
+                if !queue.contains(&name) {
+                    queue.push(name);
+                }
+            }
+        }
+        next += 1;
+    }
+    false
+}
+
+/// In di.xml: two non-Magento modules replacing the same type without a
+/// `<sequence>` between them or with one silently losing.
+pub fn preference_conflicts(
+    project: &host::Project,
+    index: &ModuleIndex,
+    usages: &Usages,
+    doc: &Document,
+) -> Vec<Diagnostic> {
+    if !doc.path.ends_with("/di.xml") {
+        return Vec::new();
+    }
+    // Overriding Magento's own preference is the normal case, not a conflict.
+    let custom = |name: &str| !name.starts_with("Magento_");
+    let Some((own, sequence)) = module_of(project, &doc.path).filter(|m| custom(&m.0)) else {
+        return Vec::new();
+    };
+    let area = |path: &str| path.split_once("/etc/").map(|(_, rest)| rest.to_owned());
+    let order = project.read_file("app/etc/config.php").ok();
+    let rank = |name: &str| order.as_deref().and_then(|o| model::load_rank(o, name));
+    if order.is_some() && rank(&own).is_none() {
+        return Vec::new();
+    }
+    let clean = |class: &str| class.trim_start_matches('\\').to_owned();
+    let mut found = Vec::new();
+    let names = xml_names(&doc.text);
+    for n in names
+        .iter()
+        .filter(|n| n.element == "preference" && n.attribute == "for")
+    {
+        let from = clean(&n.value);
+        let to = names
+            .iter()
+            .find(|o| o.tag == n.tag && o.attribute == "type")
+            .map(|o| clean(&o.value));
+        for file in index.di.iter().chain(&usages.di) {
+            if doc.path.ends_with(&file.path) || area(&file.path) != area(&doc.path) {
+                continue;
+            }
+            let Some(rival) = file
+                .preferences
+                .iter()
+                .find(|p| clean(&p.from) == from && Some(clean(&p.to)) != to)
+            else {
+                continue;
+            };
+            let Some((other, theirs)) = module_of(project, &file.path).filter(|m| custom(&m.0))
+            else {
+                continue;
+            };
+            if (order.is_some() && rank(&other).is_none())
+                || follows(project, index, &sequence, &other)
+                || follows(project, index, &theirs, &own)
+            {
+                continue;
+            }
+            let verdict = match (rank(&own), rank(&other)) {
+                (Some(a), Some(b)) if a < b => "this preference is ignored",
+                (Some(_), Some(_)) => "this preference wins only by load order",
+                _ => "no <sequence> says which one wins",
+            };
+            let message = format!(
+                "{other} also replaces {from} (with {}); {verdict}",
+                clean(&rival.to)
+            );
+            found.push(warning(&doc.text, n.at, n.value.len(), message));
+        }
+    }
+    found
+}
+
 /// In di.xml: disabling a plugin that is not declared, and taking a plugin name
 /// another file already uses for the same type.
 pub fn plugin_names(
@@ -170,7 +279,10 @@ pub fn plugin_names(
                 });
                 match other {
                     Some((path, p)) => {
-                        format!("Plugin name {name} is already used by {} in {path}", p.plugin)
+                        format!(
+                            "Plugin name {name} is already used by {} in {path}",
+                            p.plugin
+                        )
                     }
                     None if repeated => format!("Plugin name {name} is used twice"),
                     None => continue,
@@ -236,9 +348,14 @@ fn areas_meet(a: &str, b: &str) -> bool {
 fn exists(project: &host::Project, index: &ModuleIndex, fqn: &str) -> bool {
     // Names without a namespace are virtual types or PHP's own classes.
     if !fqn.contains('\\')
-        || ["Extension", "ExtensionInterface", "ExtensionFactory", "ExtensionInterfaceFactory"]
-            .iter()
-            .any(|suffix| fqn.ends_with(suffix))
+        || [
+            "Extension",
+            "ExtensionInterface",
+            "ExtensionFactory",
+            "ExtensionInterfaceFactory",
+        ]
+        .iter()
+        .any(|suffix| fqn.ends_with(suffix))
     {
         return true;
     }
@@ -274,7 +391,10 @@ fn exists(project: &host::Project, index: &ModuleIndex, fqn: &str) -> bool {
         .iter()
         .any(|m| m.dir.contains("app/code/") && m.name.starts_with(&prefix));
     let magento = vendor == "Magento"
-        && index.psr4.iter().any(|p| p.prefix == "Magento\\Framework\\");
+        && index
+            .psr4
+            .iter()
+            .any(|p| p.prefix == "Magento\\Framework\\");
     !(known || ours || magento)
 }
 
@@ -303,8 +423,8 @@ fn xml_names(xml: &str) -> Vec<Name> {
         let raw = xml.get(start..end).unwrap_or_default();
         match event {
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
-                let element = String::from_utf8_lossy(e.name().as_ref().as_bytes())
-                    .to_ascii_lowercase();
+                let element =
+                    String::from_utf8_lossy(e.name().as_ref().as_bytes()).to_ascii_lowercase();
                 for attribute in ["name", "for", "type", "class", "instance", "disabled"] {
                     if let Some((at, value)) = attribute_value(raw, attribute) {
                         found.push(Name {
@@ -358,7 +478,10 @@ fn attribute_value<'a>(tag: &'a str, name: &str) -> Option<(usize, &'a str)> {
         if !tag[..at].ends_with(char::is_whitespace) {
             return None;
         }
-        let rest = tag[at + name.len()..].trim_start().strip_prefix('=')?.trim_start();
+        let rest = tag[at + name.len()..]
+            .trim_start()
+            .strip_prefix('=')?
+            .trim_start();
         let quote = rest.chars().next().filter(|c| matches!(c, '"' | '\''))?;
         let value = &rest[1..1 + rest[1..].find(quote)?];
         Some((tag.len() - rest.len() + 1, value))

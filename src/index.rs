@@ -74,7 +74,7 @@ pub fn build_usages(project: &host::Project, index: &ModuleIndex) -> Option<Usag
         return None;
     }
     // An open task raises the call budget from 5 s to 60 s.
-    let task = host::begin_task("Magento: indexing XML", true);
+    let task = host::begin_task("Indexing Magento", true);
     let vendor = host::setting_bool("includeVendor") != Some(false);
     let mut files = Vec::new();
     for (own, packages) in USAGE_GLOBS {
@@ -200,7 +200,11 @@ pub fn reload(project: &host::Project, root: &str) -> ModuleIndex {
     let index = build(project, root);
     // An empty index is not cached: the project may not be installed yet.
     let empty = index.modules.is_empty() && index.psr4.is_empty() && index.di.is_empty();
-    let json = if empty { None } else { serde_json::to_string(&index).ok() };
+    let json = if empty {
+        None
+    } else {
+        serde_json::to_string(&index).ok()
+    };
     match json {
         Some(json) => save(STORAGE_KEY, root, &json),
         None => {

@@ -8,16 +8,20 @@ mod nav;
 mod text;
 
 use openidea_plugin::diagnostics::DiagnosticsProvider;
-use openidea_plugin::providers::{
-    CompletionItem, CompletionKind, Document, LineMarker, Providers,
+use openidea_plugin::providers::{CompletionItem, CompletionKind, Document, LineMarker, Providers};
+use openidea_plugin::{
+    Context, Error, Event, EventKind, Invocation, Plugin, SubscriptionOptions, host,
+    register_plugin,
 };
-use openidea_plugin::{Context, Error, Event, EventKind, Invocation, Plugin, host, register_plugin};
 use openidea_plugin::{Diagnostic, Location, Position, Range};
+use std::collections::HashMap;
 
 #[derive(Default)]
 pub struct MagentoPlugin {
     /// In-memory copy of the stored usages, so providers do not parse them again.
     usages: Option<model::Usages>,
+    /// Markers by document path, with the text they were computed from.
+    markers: HashMap<String, (String, Vec<LineMarker>)>,
 }
 
 impl Plugin for MagentoPlugin {
@@ -26,22 +30,64 @@ impl Plugin for MagentoPlugin {
         // XML usages are built on editor events and stored for later calls.
         host::subscribe(EventKind::FileOpened)?;
         host::subscribe(EventKind::EditorFocused)?;
+        host::subscribe(EventKind::FileSaved)?;
+        // What the module index is built from, however it was changed.
+        host::subscribe_paths_with_options(
+            "files-changed",
+            &SubscriptionOptions::new(["app/**/di.xml", "app/**/module.xml", "app/etc/config.php"])
+                .with_debounce_ms(500),
+        )?;
         Ok(())
     }
 
-    fn handle_events(&mut self, _events: &[Event], ctx: &Invocation) {
+    fn handle_events(&mut self, events: &[Event], ctx: &Invocation) {
         let Some(project) = ctx.project() else {
             return;
         };
         let Ok(root) = project.root() else {
             return;
         };
+        // Markers read other files, so any save can make them stale.
+        if events.iter().any(|e| matches!(e, Event::FileSaved(_))) {
+            self.markers.clear();
+        }
+        let changed = events.iter().any(|e| matches!(e, Event::FilesChanged(_)));
         // Providers only read what is built here.
-        let Some(index) = index::cached(&project, &root) else {
+        let index = if changed {
+            Some(index::reload(&project, &root))
+        } else {
+            index::cached(&project, &root)
+        };
+        let Some(index) = index else {
             return;
         };
-        if self.usages.as_ref().is_none_or(|u| u.root != root) {
+        let first = self.usages.as_ref().is_none_or(|u| u.root != root);
+        if first {
             self.usages = index::usages(&root).or_else(|| index::build_usages(&project, &index));
+        }
+        // The IDE keeps a tab's markers until told they are stale.
+        if first || changed {
+            self.markers.clear();
+            let _ = project.refresh_line_markers(None);
+        }
+        // Warnings are only asked for on open and edit: publish them again for
+        // a tab shown after the plugin reloaded or an index changed.
+        for event in events {
+            let (Event::FileOpened(path) | Event::EditorFocused(Some(path))) = event else {
+                continue;
+            };
+            if !path.ends_with(".xml") {
+                continue;
+            }
+            let Ok(text) = project.read_file(path) else {
+                continue;
+            };
+            self.diagnostics(&Document {
+                path: path.clone(),
+                language: "xml".into(),
+                version: 0,
+                text,
+            });
         }
     }
 
@@ -59,6 +105,8 @@ impl Plugin for MagentoPlugin {
                 let root = project.root()?;
                 let index = index::reload(&project, &root);
                 self.usages = index::build_usages(&project, &index);
+                self.markers.clear();
+                let _ = project.refresh_line_markers(None);
                 let mut report = format!(
                     "Magento index: {} modules, {} di.xml files, {} classes used in XML, {} events",
                     index.modules.len(),
@@ -118,8 +166,11 @@ impl Providers for MagentoPlugin {
         let Some(usages) = self.usages(&root) else {
             return Vec::new();
         };
-        let names: std::collections::BTreeSet<&String> =
-            usages.events.keys().chain(usages.observers.keys()).collect();
+        let names: std::collections::BTreeSet<&String> = usages
+            .events
+            .keys()
+            .chain(usages.observers.keys())
+            .collect();
         names
             .into_iter()
             .map(|name| {
@@ -147,19 +198,49 @@ impl Providers for MagentoPlugin {
     }
 
     fn line_markers(&mut self, doc: &Document) -> Vec<LineMarker> {
+        let setting = match doc.language.as_str() {
+            "xml" => "markerXml",
+            "php" => "markerPhp",
+            _ => return Vec::new(),
+        };
+        if host::setting_bool(setting) == Some(false) {
+            return Vec::new();
+        }
+        if let Some((text, markers)) = self.markers.get(&doc.path)
+            && *text == doc.text
+        {
+            return markers.clone();
+        }
         let Some(index) = self.index(doc) else {
             return Vec::new();
         };
-        match doc.language.as_str() {
+        let markers = match doc.language.as_str() {
             "xml" => nav::xml_markers(&index, doc),
-            "php" => nav::php_markers(&index, self.usages(&index.root), doc),
-            _ => Vec::new(),
+            _ => nav::php_markers(&index, self.usages(&index.root), doc),
+        };
+        self.markers
+            .insert(doc.path.clone(), (doc.text.clone(), markers.clone()));
+        // The IDE silently drops an answer that takes over 50 ms. Asked again, it
+        // gets this one from the cache, which asks for nothing more.
+        if let Some(project) = host::project_of(&doc.path) {
+            let _ = project.refresh_line_markers(Some(&doc.path));
         }
+        markers
     }
 }
 
 impl DiagnosticsProvider for MagentoPlugin {
     fn diagnostics(&mut self, doc: &Document) -> Vec<Diagnostic> {
+        // The IDE silently drops an answer that takes over 50 ms; what is
+        // published stays, so nothing is returned as well.
+        let found = self.inspect(doc);
+        let _ = host::publish_diagnostics(&doc.path, &found);
+        Vec::new()
+    }
+}
+
+impl MagentoPlugin {
+    fn inspect(&mut self, doc: &Document) -> Vec<Diagnostic> {
         let mut found = check::uncacheable(doc);
         found.extend(check::module_name(doc));
         if doc.path.ends_with(".xml")
@@ -170,6 +251,7 @@ impl DiagnosticsProvider for MagentoPlugin {
             found.extend(check::unknown_classes(&project, &index, usages, doc));
             found.extend(check::plugin_names(&project, &index, usages, doc));
             found.extend(check::observer_names(usages, doc));
+            found.extend(check::preference_conflicts(&project, &index, usages, doc));
         }
         found
     }
@@ -256,13 +338,9 @@ mod tests {
     fn providers_never_scan_and_events_build_the_missing_index() {
         let mock = workspace();
         let mut plugin = MagentoPlugin::default();
-        let di = document(
-            "/project/app/code/Acme/Shop/etc/di.xml",
-            "xml",
-            "<config/>",
-        );
+        let di = document("/project/app/code/Acme/Shop/etc/di.xml", "xml", "<config/>");
         assert!(plugin.line_markers(&di).is_empty());
-        assert!(plugin.diagnostics(&di).is_empty());
+        assert!(plugin.inspect(&di).is_empty());
         assert!(index::stored("/project").is_none());
 
         // Usages left from before, the module index gone.
@@ -377,7 +455,11 @@ mod tests {
         let core = "/project/vendor/magento/module-catalog/Model/Product.php";
         assert_eq!(
             targets,
-            [("/project/app/code/Acme/Shop/etc/di.xml", 4), (core, 3), (core, 3)]
+            [
+                ("/project/app/code/Acme/Shop/etc/di.xml", 4),
+                (core, 3),
+                (core, 3)
+            ]
         );
     }
 
@@ -436,14 +518,20 @@ mod tests {
             .collect();
         assert!(targets.contains(&(layout.to_string(), 1)), "{targets:?}");
         let di = "/project/app/code/Acme/Shop/etc/di.xml";
-        let preferences = targets.iter().filter(|t| **t == (di.to_string(), 2)).count();
+        let preferences = targets
+            .iter()
+            .filter(|t| **t == (di.to_string(), 2))
+            .count();
         assert_eq!(preferences, 1, "no duplicate entry: {targets:?}");
     }
 
     #[test]
     fn template_reference_opens_the_module_template() {
         let mock = workspace();
-        mock.add_file("app/code/Acme/Shop/view/frontend/templates/a/link.phtml", "<p>");
+        mock.add_file(
+            "app/code/Acme/Shop/view/frontend/templates/a/link.phtml",
+            "<p>",
+        );
         let mut plugin = indexed(&mock);
         let xml = "<block template=\"Acme_Shop::a/link.phtml\"/>\n<argument xsi:type=\"string\">Acme_Shop::a/link.phtml</argument>\n";
         let layout = document(
@@ -463,7 +551,11 @@ mod tests {
         ] {
             let found = plugin.definition(doc, at);
             assert_eq!(found.len(), 1, "{found:?}");
-            assert!(found[0].path.ends_with("view/frontend/templates/a/link.phtml"));
+            assert!(
+                found[0]
+                    .path
+                    .ends_with("view/frontend/templates/a/link.phtml")
+            );
         }
     }
 
@@ -550,8 +642,292 @@ mod tests {
                 .map(|m| m.target.as_ref().unwrap().path.clone())
                 .collect::<Vec<_>>()
         };
-        assert!(path_on(3)[0].ends_with("Plugin/ChildPlugin.php"), "{markers:?}");
+        assert!(
+            path_on(3)[0].ends_with("Plugin/ChildPlugin.php"),
+            "{markers:?}"
+        );
         assert!(path_on(4)[0].ends_with("etc/webapi.xml"), "{markers:?}");
+        let route = markers.iter().find(|m| m.line == 4).unwrap();
+        assert_eq!(route.icon.as_deref(), Some("icons/webapi.svg"));
+    }
+
+    #[test]
+    fn overriding_methods_link_up_to_the_declaration() {
+        let mock = inheritance();
+        mock.add_file(
+            "/project/app/code/Acme/Shop/Model/Saver.php",
+            "<?php\nnamespace Acme\\Shop\\Model;\n/**\n * @method string own()\n */\ninterface Saver {\n    public function flush();\n    public function save();\n}\n",
+        );
+        let text = "<?php\nnamespace Acme\\Shop\\Model;\nclass Deep extends Child implements Saver {\n    public function __construct() {}\n    public function save() {}\n    public function flush() {}\n    private function load() {}\n    public function own() {}\n}\n";
+        mock.add_file("/project/app/code/Acme/Shop/Model/Deep.php", text);
+        let mut plugin = indexed(&mock);
+        let doc = document("/project/app/code/Acme/Shop/Model/Deep.php", "php", text);
+        let icons: Vec<_> = plugin
+            .line_markers(&doc)
+            .into_iter()
+            .filter_map(|m| Some((m.line, m.icon?.rsplit('/').next()?.to_owned())))
+            .collect();
+        for expected in [(4, "up.svg"), (5, "up-i.svg"), (7, "up-i.svg")] {
+            assert!(
+                icons.contains(&(expected.0, expected.1.to_owned())),
+                "{icons:?}"
+            );
+        }
+        let ups: Vec<_> = plugin
+            .line_markers(&doc)
+            .into_iter()
+            .filter(|m| m.icon.as_deref().is_some_and(|i| i.starts_with("icons/up")))
+            .map(|m| {
+                let target = m.target.unwrap();
+                let file = target.path.rsplit('/').next().unwrap().to_owned();
+                (m.line, file, target.range.start.line)
+            })
+            .collect();
+        assert_eq!(
+            ups,
+            [
+                (4, "Saver.php".to_owned(), 7),
+                (4, "Base.php".to_owned(), 3),
+                (5, "Saver.php".to_owned(), 6),
+                (7, "Saver.php".to_owned(), 3)
+            ]
+        );
+    }
+
+    #[test]
+    fn preference_of_the_last_module_gets_the_down_marker() {
+        let mock = inheritance();
+        let saver = "<?php\nnamespace Acme\\Shop\\Model;\ninterface Saver {\n    public function flush();\n}\n";
+        mock.add_file("/project/app/code/Acme/Shop/Model/Saver.php", saver);
+        for (module, name) in [("Early", "Acme_Early"), ("Other", "Acme_Other")] {
+            let dir = format!("/project/app/code/Acme/{module}");
+            mock.add_file(
+                &format!("{dir}/etc/module.xml"),
+                &format!("<config><module name=\"{name}\"/></config>"),
+            );
+            mock.add_file(
+                &format!("{dir}/etc/di.xml"),
+                &format!("<config>\n  <preference for=\"Acme\\Shop\\Model\\Saver\" type=\"Acme\\{module}\\Model\\Disk\"/>\n</config>\n"),
+            );
+            mock.add_file(
+                &format!("{dir}/Model/Disk.php"),
+                &format!("<?php\nnamespace Acme\\{module}\\Model;\nclass Disk {{\n    public function flush() {{}}\n}}\n"),
+            );
+        }
+        let doc = document("/project/app/code/Acme/Shop/Model/Saver.php", "php", saver);
+        let downs = |plugin: &mut MagentoPlugin| {
+            let found: Vec<_> = plugin
+                .line_markers(&doc)
+                .into_iter()
+                .filter(|m| m.icon.as_deref() == Some("icons/down-i.svg"))
+                .map(|m| m.target.unwrap().path)
+                .collect();
+            found
+        };
+        // No load order known: both candidates.
+        assert_eq!(downs(&mut indexed(&mock)).len(), 2);
+        mock.add_file(
+            "app/etc/config.php",
+            "<?php\nreturn ['modules' => [\n    'Acme_Other' => 1,\n    'Acme_Early' => 1,\n]];\n",
+        );
+        let found = downs(&mut indexed(&mock));
+        assert!(
+            found.len() == 2 && found[0].ends_with("Early/Model/Disk.php"),
+            "{found:?}"
+        );
+
+        // Both directions on one line share one icon, so the menu has both.
+        let text = "<?php\nnamespace Acme\\Early\\Model;\nclass Disk implements \\Acme\\Shop\\Model\\Saver {\n    public function flush() {}\n}\n";
+        mock.add_file("/project/app/code/Acme/Early/Model/Disk.php", text);
+        mock.add_file(
+            "app/code/Acme/Again/etc/di.xml",
+            "<config>\n  <preference for=\"Acme\\Early\\Model\\Disk\" type=\"Acme\\Other\\Model\\Disk\"/>\n</config>\n",
+        );
+        let mut plugin = MagentoPlugin::default();
+        let project = mock.invocation().project().unwrap();
+        index::reload(&project, "/project");
+        let disk = document("/project/app/code/Acme/Early/Model/Disk.php", "php", text);
+        let icons: Vec<_> = plugin
+            .line_markers(&disk)
+            .into_iter()
+            .filter(|m| m.line == 3)
+            .filter_map(|m| m.icon)
+            .collect();
+        assert_eq!(icons, ["icons/updown-i.svg", "icons/updown-i.svg"]);
+        std::mem::drop(plugin);
+
+        // A class standing behind the interface leads down too.
+        let core = "<?php\nnamespace Acme\\Shop\\Model;\nclass Core implements Saver {\n    public function flush() {}\n}\n";
+        mock.add_file("/project/app/code/Acme/Shop/Model/Core.php", core);
+        mock.add_file(
+            "app/code/Acme/Base/etc/module.xml",
+            "<config><module name=\"Acme_Base\"/></config>",
+        );
+        mock.add_file(
+            "app/code/Acme/Base/etc/di.xml",
+            "<config>\n  <preference for=\"Acme\\Shop\\Model\\Saver\" type=\"Acme\\Shop\\Model\\Core\"/>\n</config>\n",
+        );
+        mock.add_file(
+            "app/etc/config.php",
+            "<?php\nreturn ['modules' => [\n    'Acme_Base' => 1,\n    'Acme_Other' => 1,\n    'Acme_Early' => 1,\n]];\n",
+        );
+        let doc = document("/project/app/code/Acme/Shop/Model/Core.php", "php", core);
+        let mut plugin = MagentoPlugin::default();
+        let project = mock.invocation().project().unwrap();
+        index::reload(&project, "/project");
+        let first = plugin
+            .line_markers(&doc)
+            .into_iter()
+            .find(|m| m.icon.as_deref() == Some("icons/updown-i.svg"))
+            .and_then(|m| m.target);
+        assert!(
+            first
+                .as_ref()
+                .is_some_and(|t| t.path.ends_with("Other/Model/Disk.php")),
+            "{first:?}"
+        );
+    }
+
+    #[test]
+    fn competing_preferences_warn_unless_a_sequence_orders_them() {
+        let mock = inheritance();
+        let di = |to: &str| {
+            format!("<config>\n  <preference for=\"A\\Saver\" type=\"{to}\"/>\n</config>\n")
+        };
+        for (module, sequence) in [("One", ""), ("Two", "One"), ("Rival", "")] {
+            let dir = format!("/project/app/code/Acme/{module}");
+            let sequence = if sequence.is_empty() {
+                String::new()
+            } else {
+                format!("<sequence><module name=\"Acme_{sequence}\"/></sequence>")
+            };
+            mock.add_file(
+                &format!("{dir}/etc/module.xml"),
+                &format!("<config><module name=\"Acme_{module}\">{sequence}</module></config>"),
+            );
+            mock.add_file(
+                &format!("{dir}/etc/di.xml"),
+                &di(&format!("Acme\\{module}\\Disk")),
+            );
+        }
+        let mut plugin = indexed(&mock);
+        plugin.handle_events(&[], &mock.invocation());
+        let mut conflicts = |module: &str| {
+            let path = format!("/project/app/code/Acme/{module}/etc/di.xml");
+            let doc = document(&path, "xml", &di(&format!("Acme\\{module}\\Disk")));
+            let mut found: Vec<String> = plugin
+                .inspect(&doc)
+                .into_iter()
+                .map(|d| d.message)
+                .filter(|m| m.contains("also replaces"))
+                .map(|m| m.split(' ').next().unwrap().to_owned())
+                .collect();
+            found.sort();
+            found
+        };
+        assert_eq!(conflicts("One"), ["Acme_Rival"]);
+        assert_eq!(conflicts("Two"), ["Acme_Rival"]);
+        assert_eq!(conflicts("Rival"), ["Acme_One", "Acme_Two"]);
+    }
+
+    #[test]
+    fn a_changed_di_xml_rebuilds_the_index_and_refreshes_markers() {
+        let mock = inheritance();
+        let mut plugin = indexed(&mock);
+        plugin.handle_events(&[], &mock.invocation());
+        mock.add_file(
+            "app/code/Acme/New/etc/di.xml",
+            "<config><preference for=\"A\\B\" type=\"C\\D\"/></config>",
+        );
+        let before = mock.line_marker_refreshes().len();
+        plugin.handle_events(
+            &[Event::FilesChanged(Default::default())],
+            &mock.invocation(),
+        );
+        assert_eq!(mock.line_marker_refreshes().len(), before + 1);
+        let index = index::stored("/project").unwrap();
+        assert!(
+            index.di.iter().any(|f| f.path.contains("Acme/New")),
+            "{index:?}"
+        );
+    }
+
+    #[test]
+    fn a_sibling_preference_that_does_not_override_is_no_way_down() {
+        let mock = inheritance();
+        let child = "<?php\nnamespace Acme\\Shop\\Model;\nclass Child extends Base\n{\n    public function save() {}\n}\n";
+        mock.add_file("/project/app/code/Acme/Shop/Model/Child.php", child);
+        mock.add_file(
+            "/project/app/code/Acme/Shop/Model/Twin.php",
+            "<?php\nnamespace Acme\\Shop\\Model;\nclass Twin extends Base\n{\n}\n",
+        );
+        mock.add_file(
+            "app/code/Acme/Again/etc/di.xml",
+            "<config>\n  <preference for=\"Acme\\Shop\\Model\\Base\" type=\"Acme\\Shop\\Model\\Child\"/>\n  <preference for=\"Acme\\Shop\\Model\\Base\" type=\"Acme\\Shop\\Model\\Twin\"/>\n</config>\n",
+        );
+        let mut plugin = indexed(&mock);
+        let doc = document("/project/app/code/Acme/Shop/Model/Child.php", "php", child);
+        let markers = plugin.line_markers(&doc);
+        assert!(
+            markers
+                .iter()
+                .all(|m| !m.icon.as_deref().unwrap().contains("down")),
+            "{markers:?}"
+        );
+    }
+
+    #[test]
+    fn markers_are_cached_until_an_index_changes() {
+        let mock = inheritance();
+        let mut plugin = indexed(&mock);
+        plugin.handle_events(&[], &mock.invocation());
+        let text = "<?php\nnamespace Acme\\Shop\\Model;\nclass Child extends Base\n{\n    public function save() {}\n}\n";
+        let doc = document("/project/app/code/Acme/Shop/Model/Child.php", "php", text);
+        let first = plugin.line_markers(&doc).len();
+        assert!(first > 0);
+        assert_eq!(plugin.markers.len(), 1);
+        let asked = mock.line_marker_refreshes().len();
+        assert_eq!(plugin.line_markers(&doc).len(), first);
+        assert_eq!(
+            mock.line_marker_refreshes().len(),
+            asked,
+            "a cached answer asks again"
+        );
+        plugin.handle_events(
+            &[Event::FilesChanged(Default::default())],
+            &mock.invocation(),
+        );
+        assert!(plugin.markers.is_empty());
+    }
+
+    #[test]
+    fn a_tag_over_two_lines_keeps_its_marker_and_warnings_are_published() {
+        let mock = inheritance();
+        let mut plugin = indexed(&mock);
+        let xml = "<config>\n  <preference for=\"A\\B\"\n      type=\"Acme\\Shop\\Model\\Base\"/>\n</config>\n";
+        let di = document("/project/app/code/Acme/Shop/etc/di.xml", "xml", xml);
+        let lines: Vec<_> = plugin.line_markers(&di).iter().map(|m| m.line).collect();
+        assert_eq!(lines, [1]);
+        let layout = document(
+            "/project/app/code/Acme/Shop/view/frontend/layout/x.xml",
+            "xml",
+            "<page>\n  <block cacheable=\"false\"/>\n</page>\n",
+        );
+        assert!(plugin.diagnostics(&layout).is_empty());
+        assert_eq!(mock.diagnostics()[&layout.path].len(), 1);
+    }
+
+    #[test]
+    fn a_focused_xml_file_gets_its_warnings_without_being_asked() {
+        let mock = inheritance();
+        let path = "/project/app/code/Acme/Shop/view/frontend/layout/x.xml";
+        mock.add_file(path, "<page>\n  <block cacheable=\"false\"/>\n</page>\n");
+        let mut plugin = indexed(&mock);
+        plugin.handle_events(
+            &[Event::EditorFocused(Some(path.into()))],
+            &mock.invocation(),
+        );
+        assert_eq!(mock.diagnostics()[path].len(), 1);
     }
 
     #[test]
@@ -589,14 +965,18 @@ mod tests {
         assert_eq!(items.len(), 1, "{items:?}");
         assert_eq!(items[0].label, "customer_logout");
         assert_eq!(items[0].replace.unwrap().start.character, 15);
-        assert!(plugin.completion(&events, Position::new(0, 8), None).is_empty());
+        assert!(
+            plugin
+                .completion(&events, Position::new(0, 8), None)
+                .is_empty()
+        );
 
         let layout = document(
             "/project/app/code/Acme/Shop/view/frontend/layout/x.xml",
             "xml",
             "<page>\n  <block name=\"a\" cacheable=\"false\"/>\n</page>\n",
         );
-        let found = plugin.diagnostics(&layout);
+        let found = plugin.inspect(&layout);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].range.start.line, 1);
     }
@@ -622,9 +1002,12 @@ mod tests {
 </config>
 "#,
         );
-        let found: Vec<String> = plugin.diagnostics(&di).into_iter().map(|d| d.message).collect();
+        let found: Vec<String> = plugin.inspect(&di).into_iter().map(|d| d.message).collect();
         assert_eq!(found.len(), 2, "{found:?}");
-        assert!(found[0].contains("Model\\Nope") && found[1].contains("Sohp"), "{found:?}");
+        assert!(
+            found[0].contains("Model\\Nope") && found[1].contains("Sohp"),
+            "{found:?}"
+        );
 
         for (path, language, text) in [
             (
@@ -638,7 +1021,7 @@ mod tests {
                 "<?php\nComponentRegistrar::register(ComponentRegistrar::MODULE, 'Acme_Shp', __DIR__);\n",
             ),
         ] {
-            let found = plugin.diagnostics(&document(path, language, text));
+            let found = plugin.inspect(&document(path, language, text));
             assert_eq!(found.len(), 1, "{path}");
             assert!(found[0].message.contains("Acme_Shop"));
             assert_eq!(found[0].range.start.line, 1);
@@ -687,9 +1070,12 @@ mod tests {
 </config>
 "#,
         );
-        let found: Vec<String> = plugin.diagnostics(&di).into_iter().map(|d| d.message).collect();
+        let found: Vec<String> = plugin.inspect(&di).into_iter().map(|d| d.message).collect();
         assert_eq!(found.len(), 2, "{found:?}");
-        assert!(found[0].contains("coer") && found[1].contains("already used"), "{found:?}");
+        assert!(
+            found[0].contains("coer") && found[1].contains("already used"),
+            "{found:?}"
+        );
 
         // Areas never loaded together, and the same class with a leading `\`.
         mock.add_file(
@@ -700,7 +1086,9 @@ mod tests {
             "app/code/Acme/Shop/etc/webapi_rest/di.xml",
             "<config><type name=\"A\\E\"><plugin name=\"n\" type=\"\\C\\D\"/></type></config>",
         );
-        plugin.run_command("reload-index", &mock.invocation(), None).unwrap();
+        plugin
+            .run_command("reload-index", &mock.invocation(), None)
+            .unwrap();
         let admin = document(
             "/project/app/code/Acme/Shop/etc/adminhtml/di.xml",
             "xml",
@@ -712,8 +1100,11 @@ mod tests {
             "<config><type name=\"A\\E\"><plugin name=\"n\" type=\"C\\D\"/></type></config>",
         );
         for doc in [admin, global] {
-            let found = plugin.diagnostics(&doc);
-            assert!(!found.iter().any(|d| d.message.contains("already used")), "{found:?}");
+            let found = plugin.inspect(&doc);
+            assert!(
+                !found.iter().any(|d| d.message.contains("already used")),
+                "{found:?}"
+            );
         }
 
         let system = document(
@@ -721,7 +1112,7 @@ mod tests {
             "xml",
             "<config>\n <source_model>Acme\\Shop\\Model\\Product</source_model>\n <backend_model>Acme\\Shop\\Model\\Nope</backend_model>\n</config>\n",
         );
-        let found = plugin.diagnostics(&system);
+        let found = plugin.inspect(&system);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].range.start.line, 2);
     }
@@ -770,7 +1161,7 @@ mod tests {
             "xml",
             "<config><event name=\"logout\">\n <observer name=\"core\" disabled=\"true\"/>\n <observer name=\"croe\" disabled=\"true\"/>\n</event></config>",
         );
-        let found = plugin.diagnostics(&events);
+        let found = plugin.inspect(&events);
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(found[0].message.contains("croe"), "{found:?}");
         let target = plugin.definition(&events, Position::new(1, 18));
@@ -810,7 +1201,14 @@ mod tests {
             "<?php\nnamespace Acme\\Shop\\Model;\nclass Front\n{\n    function run(Request $request) {\n        $x = 'a_' . $request->getRouteName();\n        $request->getParam(1);\n        $this->request->getRouteName();\n    }\n}\n",
         );
         for line in [5, 7] {
-            let column = doc.text.lines().nth(line).unwrap().find("getRoute").unwrap() + 2;
+            let column = doc
+                .text
+                .lines()
+                .nth(line)
+                .unwrap()
+                .find("getRoute")
+                .unwrap()
+                + 2;
             let found = plugin.definition(&doc, Position::new(line as u32, column as u32));
             assert_eq!(found.len(), 1, "line {line}: {found:?}");
             assert!(found[0].path.ends_with("Model/Http.php"), "{found:?}");
@@ -824,7 +1222,10 @@ mod tests {
     fn setup_application_classes_are_known() {
         let mock = workspace();
         mock.add_dir("vendor/magento/framework");
-        mock.add_file("setup/src/Magento/Setup/Module/Setup.php", "<?php class Setup {}");
+        mock.add_file(
+            "setup/src/Magento/Setup/Module/Setup.php",
+            "<?php class Setup {}",
+        );
         mock.add_file(
             "vendor/composer/installed.json",
             r#"{"packages":[{"name":"magento/framework","install-path":"../magento/framework","autoload":{"psr-4":{"Magento\\Framework\\":""}}}]}"#,
@@ -836,7 +1237,7 @@ mod tests {
             "xml",
             "<config><preference for=\"Magento\\Setup\\Module\\Setup\" type=\"\\Magento\\Setup\\Module\\Nope\"/></config>",
         );
-        let found = plugin.diagnostics(&di);
+        let found = plugin.inspect(&di);
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(found[0].message.contains("Nope"), "{found:?}");
     }

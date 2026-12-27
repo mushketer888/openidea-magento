@@ -1,6 +1,7 @@
 # Magento 2 for OpenIDEA
 
 Magento 2 / Adobe Commerce / Mage-OS development support for [OpenIDEA](https://github.com/l0ng-ai/openidea).
+Requires OpenIDEA 0.1.61 or newer.
 
 ## ✨ Features
 
@@ -49,6 +50,20 @@ Magento 2 / Adobe Commerce / Mage-OS development support for [OpenIDEA](https://
     every layout XML and `di.xml` in `app/` and `vendor/` naming the class. This
     list is built once on the first editor event; **Magento: Reload Module
     Index** rebuilds it.
+  - A method that overrides or implements one of a parent class or interface has
+    an up-arrow leading to that declaration, or a menu when several parents declare it.
+  - A method of a class or interface replaced by a `preference` (also a class
+    that is the preference of an interface) — a down-arrow to every class that
+    overrides it, the winner first. With `app/etc/config.php` the module loaded
+    last wins; the others are marked as ignored.
+  - Methods declared as `@method` in a parent's docblock get the up-arrow too.
+  - Arrows to or from an interface carry an "I".
+  - A line leading both ways has one up-down icon with a single menu.
+  - **The first entry of that menu is the winner**, the class Magento runs (given `app/etc/config.php`).
+    The IDE draws the menu, so the others cannot be labelled there; hover the
+    icon to see which are ignored.
+  - In `di.xml`, a warning when two non-Magento modules replace the same type
+    and no `<sequence>` orders them.
   - In a plugin class — the class line points to its `<plugin>` declaration, and
     each `before`/`around`/`after<Method>` handler points to the intercepted
     method, whether the target declares it or inherits it.
@@ -106,7 +121,9 @@ Index** button):
 
 - `project.read` — read project files and list them.
 - `storage` — cache the module index and the XML class usages, per project.
-- `events` — build both when a file is opened or focused.
+- `events` — build both when a file is opened or focused, rebuild the module
+  index when `di.xml`, `module.xml` or `config.php` change, and refresh markers
+  after a save.
 
 No network, no processes, no file writes.
 
@@ -129,6 +146,19 @@ openidea-plugin pack . --key publisher.key --publisher <publisher>
 ```
 
 ## 📝 Changelog
+
+### 0.3.0
+
+- ⬆️ A method leads up to every declaration it overrides or implements,
+  including `@method` ones.
+- ⬇️ It leads down to the classes a `preference` puts in its place, the winner
+  first. Arrows to or from an interface carry an "I".
+- ⚠️ A warning when two modules replace the same type with no `<sequence>`.
+- 🌐 Web API routes have their own icon.
+- 🔄 The index rebuilds itself when `di.xml`, `module.xml` or `config.php` change.
+- 🐛 Fixed: icons and warnings silently not appearing on large files.
+- 🐛 Fixed: no marker on a `di.xml` tag spanning several lines.
+- ❗ Requires OpenIDEA 0.1.61 or newer.
 
 ### 0.2.0
 

@@ -1,17 +1,25 @@
 //! Go-to-declaration and gutter markers for di.xml ⇄ PHP classes.
 
-use std::collections::{BTreeMap, BTreeSet};
 use crate::index::{ancestors, read_class as read_source};
 use crate::model::{self, ModuleIndex, PluginDecl, Usages};
 use crate::text;
 use openidea_plugin::host;
 use openidea_plugin::providers::{Document, LineMarker};
 use openidea_plugin::{Location, Position, Range};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Gutter icons declared in `[[contributes.markerIcons]]`.
 const XML_ICON: &str = "icons/xml.svg";
 const METHOD_ICON: &str = "icons/method.svg";
 const PLUGIN_ICON: &str = "icons/plugin.svg";
+const UP_ICON: &str = "icons/up.svg";
+const DOWN_ICON: &str = "icons/down.svg";
+const UPDOWN_ICON: &str = "icons/updown.svg";
+const WEBAPI_ICON: &str = "icons/webapi.svg";
+// The same arrows with an "I": the declaration is an interface's.
+const UP_I_ICON: &str = "icons/up-i.svg";
+const DOWN_I_ICON: &str = "icons/down-i.svg";
+const UPDOWN_I_ICON: &str = "icons/updown-i.svg";
 
 /// Resolves the class reference at `at` in an XML document
 /// (`preference`/`type`/`plugin type`).
@@ -231,9 +239,9 @@ pub fn public_methods(index: &ModuleIndex, doc: &Document, fqn: &str) -> BTreeMa
     for (class, _, text) in std::iter::once(own).chain(ancestors(index, &project, &source)) {
         let lines: Vec<&str> = text.lines().collect();
         for (name, line) in text::php_methods(&text) {
-            let public = lines.get(line as usize).is_some_and(|l| {
-                !l.contains("private ") && !l.contains("protected ")
-            });
+            let public = lines
+                .get(line as usize)
+                .is_some_and(|l| !l.contains("private ") && !l.contains("protected "));
             if public && !name.starts_with("__") {
                 found.entry(name).or_insert_with(|| class.clone());
             }
@@ -345,7 +353,9 @@ fn layout_locations(
 // are not resolved.
 fn template_locations(index: &ModuleIndex, doc: &Document, offset: usize) -> Vec<Location> {
     let token = text::path_token_at(&doc.text, offset);
-    let Some((module, file)) = token.split_once("::").filter(|(_, f)| f.ends_with(".phtml"))
+    let Some((module, file)) = token
+        .split_once("::")
+        .filter(|(_, f)| f.ends_with(".phtml"))
     else {
         return Vec::new();
     };
@@ -354,7 +364,8 @@ fn template_locations(index: &ModuleIndex, doc: &Document, offset: usize) -> Vec
     };
     let areas = ["frontend", "adminhtml"];
     let own = areas.into_iter().find(|area| {
-        doc.path.contains(&format!("/view/{area}/")) || doc.path.contains(&format!("/design/{area}/"))
+        doc.path.contains(&format!("/view/{area}/"))
+            || doc.path.contains(&format!("/design/{area}/"))
     });
     let areas = match own {
         Some(area) => vec![area, "base"],
@@ -446,12 +457,16 @@ pub fn xml_markers(index: &ModuleIndex, doc: &Document) -> Vec<LineMarker> {
         return Vec::new();
     }
     let mut markers = Vec::new();
-    for (line, raw) in doc.text.lines().enumerate() {
+    let lines: Vec<&str> = doc.text.lines().collect();
+    for (line, raw) in lines.iter().enumerate() {
         let trimmed = raw.trim_start();
         if !(trimmed.starts_with("<preference") || trimmed.starts_with("<plugin")) {
             continue;
         }
-        let Some(fqn) = attribute_in(raw, "type") else {
+        // The tag may go on for several lines: `type` is often on the next one.
+        let end = lines[line..].iter().position(|l| l.contains('>'));
+        let tag = lines[line..=line + end.unwrap_or(0)].join(" ");
+        let Some(fqn) = attribute_in(&tag, "type") else {
             continue;
         };
         if let Some(location) = class_location(index, doc, &fqn) {
@@ -558,7 +573,11 @@ pub fn php_markers(
     // Every other XML naming the class (layout blocks, di.xml of packages). Same
     // icon as above, so the host merges them into one chooser.
     if let Some(line) = text::php_type_line(&doc.text, short) {
-        for usage in usages.and_then(|u| u.classes.get(&fqn)).into_iter().flatten() {
+        for usage in usages
+            .and_then(|u| u.classes.get(&fqn))
+            .into_iter()
+            .flatten()
+        {
             if seen.insert((line, usage.path.clone(), usage.line)) {
                 markers.push(LineMarker {
                     line,
@@ -592,8 +611,7 @@ pub fn php_markers(
             continue;
         };
         for &(_, plugin) in &own {
-            let Some((path, target_line)) = find_method(index, doc, &plugin.target, &method)
-            else {
+            let Some((path, target_line)) = find_method(index, doc, &plugin.target, &method) else {
                 continue;
             };
             if seen.insert((line, path.clone(), target_line)) {
@@ -635,7 +653,7 @@ pub fn php_markers(
                 if seen.insert((line, route.path.clone(), route.line)) {
                     markers.push(LineMarker {
                         line,
-                        icon: Some(XML_ICON.into()),
+                        icon: Some(WEBAPI_ICON.into()),
                         tooltip: format!("Web API route — {}", route.path),
                         target: Some(location(route.path.clone(), route.line)),
                     });
@@ -660,5 +678,243 @@ pub fn php_markers(
             }
         }
     }
+
+    // Down to the classes a `preference` puts in place of this one, or of an
+    // interface this one is the preference of; the winner comes first.
+    let bases: Vec<&str> = std::iter::once(fqn.as_str())
+        .chain(
+            di.iter()
+                .flat_map(|file| &file.preferences)
+                .filter(|p| p.to.trim_start_matches('\\') == fqn)
+                .map(|p| p.from.trim_start_matches('\\')),
+        )
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut candidates: Vec<_> = bases
+        .iter()
+        .flat_map(|base| preferred(&project, &di, base))
+        .filter(|(_, class, _)| *class != fqn)
+        .collect();
+    candidates.sort_by_key(|(_, _, wins)| !wins);
+    let down_icon = if is_interface(&doc.text) {
+        DOWN_I_ICON
+    } else {
+        DOWN_ICON
+    };
+    for (area, class, wins) in candidates {
+        let mut scope = if area.is_empty() {
+            String::new()
+        } else {
+            format!(" ({area})")
+        };
+        if !wins {
+            scope.push_str(" — ignored: another module loads later");
+        }
+        // Read the class and its ancestors once: a lookup per method would not
+        // fit the 500 ms budget on a large interface.
+        let Some((path, text)) = read_source(index, &project, &class) else {
+            continue;
+        };
+        let above = ancestors(index, &project, &text);
+        let mut declared = BTreeMap::new();
+        for (path, text) in
+            std::iter::once((&path, &text)).chain(above.iter().map(|(_, p, t)| (p, t)))
+        {
+            for (method, line) in text::php_methods(text) {
+                declared.entry(method).or_insert((path.clone(), line));
+            }
+        }
+        for (method, line) in inheritable_methods(&doc.text) {
+            let Some((path, target_line)) = declared.get(&method).cloned() else {
+                continue;
+            };
+            // Not overridden: the preference runs the method written here, or
+            // one this class inherits too, which is no way down.
+            if path != doc.path
+                && !parents.iter().any(|(_, parent, _)| *parent == path)
+                && seen.insert((line, path.clone(), target_line))
+            {
+                markers.push(LineMarker {
+                    line,
+                    icon: Some(down_icon.into()),
+                    tooltip: format!("Preference {class}::{method}{scope}"),
+                    target: Some(location(path, target_line)),
+                });
+            }
+        }
+    }
+
+    // Up to every declaration a method overrides or implements, nearest first;
+    // the host offers a chooser for several. Added last, so on a shared line
+    // the other icon stays.
+    let inherited: Vec<_> = parents
+        .iter()
+        .map(|(name, path, text)| {
+            let mut declared = inheritable_methods(text);
+            declared.extend(text::doc_methods(text));
+            (name, path, is_interface(text), declared)
+        })
+        .collect();
+    for (method, line) in inheritable_methods(&doc.text) {
+        let found: Vec<_> = inherited
+            .iter()
+            .filter_map(|(name, path, interface, declared)| {
+                let (_, target_line) = declared.iter().find(|(other, _)| *other == method)?;
+                Some((name, path, *interface, *target_line))
+            })
+            .collect();
+        // One icon per line, or the host would split the menu.
+        let icon = if found.iter().all(|(_, _, interface, _)| *interface) {
+            UP_I_ICON
+        } else {
+            UP_ICON
+        };
+        for (name, path, _, target_line) in found {
+            markers.push(LineMarker {
+                line,
+                icon: Some(icon.into()),
+                tooltip: format!("Overrides or implements {name}::{method}"),
+                target: Some(location((*path).clone(), target_line)),
+            });
+        }
+    }
+    // A line leading both ways gets one icon, so one menu: the host merges
+    // markers of the same icon.
+    let lines_with = |icons: [&str; 2]| -> BTreeSet<u32> {
+        let found = markers
+            .iter()
+            .filter(|m| m.icon.as_deref().is_some_and(|i| icons.contains(&i)));
+        found.map(|m| m.line).collect()
+    };
+    let both = &lines_with([UP_ICON, UP_I_ICON]) & &lines_with([DOWN_ICON, DOWN_I_ICON]);
+    let interfaces = lines_with([UP_I_ICON, DOWN_I_ICON]);
+    for marker in &mut markers {
+        let arrows = [UP_ICON, UP_I_ICON, DOWN_ICON, DOWN_I_ICON];
+        let arrow = marker.icon.as_deref().is_some_and(|i| arrows.contains(&i));
+        if arrow && both.contains(&marker.line) {
+            let icon = if interfaces.contains(&marker.line) {
+                UPDOWN_I_ICON
+            } else {
+                UPDOWN_ICON
+            };
+            marker.icon = Some(icon.into());
+        }
+    }
     markers
+}
+
+fn is_interface(text: &str) -> bool {
+    text.lines()
+        .any(|l| l.trim_start().starts_with("interface "))
+}
+
+/// Every class a `preference` names for `fqn`, per area ("" is global), and
+/// whether Magento creates it. With `app/etc/config.php` the module loaded last
+/// wins, as in Magento; without it the order is unknown and all of them do.
+fn preferred(
+    project: &host::Project,
+    di: &[&model::DiFile],
+    fqn: &str,
+) -> BTreeSet<(String, String, bool)> {
+    let order = project.read_file("app/etc/config.php").ok();
+    // Position of an enabled module; `None` for a disabled one.
+    let rank = |path: &str| {
+        let Some(order) = &order else { return Some(0) };
+        let name = path
+            .split_once("/etc/")
+            .and_then(|(dir, _)| project.read_file(&format!("{dir}/etc/module.xml")).ok())
+            .and_then(|xml| model::parse_module_name(&xml));
+        // `app/etc/di.xml` belongs to no module and loads first.
+        let Some(name) = name else { return Some(0) };
+        model::load_rank(order, &name)
+    };
+    let clean = |class: &str| class.trim_start_matches('\\').to_owned();
+    // (area, from, to, rank)
+    let mut all: Vec<(&str, String, String, usize)> = Vec::new();
+    let mut wanted = vec![fqn.to_owned()];
+    // Preferences chain (A → B → C); the list is short, so five steps are plenty.
+    for _ in 0..5 {
+        let mut next = Vec::new();
+        for file in di {
+            for p in &file.preferences {
+                if !wanted.contains(&clean(&p.from)) {
+                    continue;
+                }
+                let Some(rank) = rank(&file.path) else {
+                    continue;
+                };
+                let area = file
+                    .path
+                    .rsplit_once("/etc/")
+                    .and_then(|(_, rest)| rest.strip_suffix("/di.xml"))
+                    .unwrap_or("");
+                next.push(clean(&p.to));
+                all.push((area, clean(&p.from), clean(&p.to), rank));
+            }
+        }
+        wanted = next;
+    }
+    let step = |area: &str, from: &str| -> Vec<String> {
+        let mut found: Vec<_> = all.iter().filter(|p| p.0 == area && p.1 == from).collect();
+        if found.is_empty() {
+            found = all
+                .iter()
+                .filter(|p| p.0.is_empty() && p.1 == from)
+                .collect();
+        }
+        if order.is_some() {
+            found.sort_by_key(|p| p.3);
+            found.drain(..found.len().saturating_sub(1));
+        }
+        found.into_iter().map(|p| p.2.clone()).collect()
+    };
+    let mut result = BTreeSet::new();
+    let areas: BTreeSet<&str> = all.iter().filter(|p| p.1 == fqn).map(|p| p.0).collect();
+    for area in areas {
+        let mut classes = step(area, fqn);
+        for _ in 0..5 {
+            classes = classes
+                .into_iter()
+                .flat_map(|class| {
+                    let further = step(area, &class);
+                    if further.is_empty() {
+                        vec![class]
+                    } else {
+                        further
+                    }
+                })
+                .collect();
+        }
+        result.extend(classes.into_iter().map(|class| (area.to_owned(), class)));
+    }
+    all.iter()
+        .map(|(area, _, to, _)| {
+            let wins = result.contains(&(area.to_string(), to.clone()));
+            (area.to_string(), to.clone(), wins)
+        })
+        .collect()
+}
+
+/// Methods a subclass can override: no constructors, no private ones, and no
+/// "function" mentioned in a comment.
+fn inheritable_methods(text: &str) -> Vec<(String, u32)> {
+    let lines: Vec<&str> = text.lines().collect();
+    let modifiers = [
+        "public",
+        "protected",
+        "abstract",
+        "final",
+        "static",
+        "function",
+    ];
+    text::php_methods(text)
+        .into_iter()
+        .filter(|(name, line)| {
+            let declaration = lines[*line as usize].trim_start();
+            name != "__construct"
+                && modifiers.iter().any(|word| declaration.starts_with(word))
+                && !declaration.contains("private ")
+        })
+        .collect()
 }
