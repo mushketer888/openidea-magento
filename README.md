@@ -13,7 +13,8 @@ Requires OpenIDEA 0.1.61 or newer.
   `<module name="…"/>`) and `vendor/composer/installed.json` (PSR-4 prefixes,
   longest prefix wins). Every PHP class name resolves to its file: `app/code`
   first, then the owning Composer package. The index is built when a file is
-  opened or focused, cached per project in plugin storage and rebuilt on demand
+  opened or focused, cached per project in plugin storage, built again once
+  per IDE session when the IDE stops finding new files, and on demand
   with **Magento: Reload Module Index**. All projects share 64 MiB: when it is
   full, the indexes of other projects are removed and you are told so.
 - **Go to declaration from `di.xml`** (`definition` provider, language `xml`):
@@ -147,6 +148,15 @@ openidea-plugin pack . --key publisher.key --publisher <publisher>
 ```
 
 ## 📝 Changelog
+
+### 0.3.1
+
+- 🐛 Fixed: icons missing until **Reload Module Index** after opening a project
+  the IDE was still indexing, or after changes made while it was closed.
+- 💥 Fixed: the plugin could time out after 5 s while the IDE was indexing.
+- 🐛 Fixed: an incomplete index stored when the project was closed during
+  indexing.
+- 📋 The IDE log says what each indexing found.
 
 ### 0.3.0
 

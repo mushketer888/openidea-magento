@@ -231,6 +231,9 @@ pub fn parse_di(xml: &str) -> (Vec<PreferenceDecl>, Vec<PluginDecl>) {
 /// Class name → the XML elements naming it in an attribute, across the project.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Usages {
+    /// The event search failed, as when the project is closed meanwhile.
+    #[serde(skip)]
+    pub partial: bool,
     /// Virtual type name → its `<virtualType>` declarations.
     pub virtual_types: BTreeMap<String, Vec<Dispatch>>,
     #[serde(default)]

@@ -57,6 +57,11 @@ fn evict(root: &str) {
     }
 }
 
+/// A line in the IDE's log, to see what was indexed without opening the storage.
+fn log(message: &str) {
+    host::log(openidea_plugin::LogLevel::Info, message);
+}
+
 /// The stored class usages of the project at `root`, if they were built.
 pub fn usages(root: &str) -> Option<Usages> {
     let json = host::storage::get(&key(USAGES_KEY, root)).ok().flatten()?;
@@ -110,13 +115,42 @@ pub fn build_usages(project: &host::Project, index: &ModuleIndex) -> Option<Usag
         }
     }
     task.report(files.len() as u32, None, Some("event dispatches"));
-    collect_dispatches(&mut usages, project, vendor);
+    usages.partial = !collect_dispatches(&mut usages, project, vendor);
     task.report(files.len() as u32, None, Some("plugin targets"));
     collect_heirs(&mut usages, project, index);
-    if let Ok(json) = serde_json::to_string(&usages) {
+    // An incomplete one must not replace what is stored.
+    if !usages.partial
+        && let Ok(json) = serde_json::to_string(&usages)
+    {
         save(USAGES_KEY, root, &json);
     }
+    log(&format!(
+        "usages of {root}: {} files, {} classes, {} events",
+        files.len(),
+        usages.classes.len(),
+        usages.events.len()
+    ));
     Some(usages)
+}
+
+/// How many of the files the indexes are built from the IDE finds by now.
+pub fn count_files(project: &host::Project) -> usize {
+    // While the IDE indexes, one search can take most of an event's 5 s.
+    let _task = host::begin_task("Indexing Magento", false);
+    let vendor = host::setting_bool("includeVendor") != Some(false);
+    let usages = USAGE_GLOBS
+        .iter()
+        .flat_map(|(own, packages)| std::iter::once(*own).chain(vendor.then_some(*packages)));
+    [MODULE_GLOB, DI_GLOB]
+        .into_iter()
+        .chain(usages)
+        .map(|glob| {
+            project
+                .find_files(glob, FILE_LIMIT)
+                .unwrap_or_default()
+                .len()
+        })
+        .sum()
 }
 
 /// Reads again the changed XML files, instead of everything `build_usages` does.
@@ -244,6 +278,12 @@ pub fn stored(root: &str) -> Option<ModuleIndex> {
 /// Forces a rebuild and stores it.
 pub fn reload(project: &host::Project, root: &str) -> ModuleIndex {
     let index = build(project, root);
+    log(&format!(
+        "index of {root}: {} modules, {} di.xml, {} namespaces",
+        index.modules.len(),
+        index.di.len(),
+        index.psr4.len()
+    ));
     // An empty index is not cached: the project may not be installed yet.
     let empty = index.modules.is_empty() && index.psr4.is_empty() && index.di.is_empty();
     let json = if empty {
@@ -270,6 +310,8 @@ fn build(project: &host::Project, root: &str) -> ModuleIndex {
     if !model::is_magento_root(|rel| project.exists(rel).unwrap_or(false)) {
         return index;
     }
+    // While the IDE indexes, the searches alone can outlast an event's 5 s.
+    let _task = host::begin_task("Indexing Magento", false);
     for path in project
         .find_files(MODULE_GLOB, FILE_LIMIT)
         .unwrap_or_default()
@@ -319,7 +361,7 @@ fn build(project: &host::Project, root: &str) -> ModuleIndex {
 
 /// One search for every `dispatch(` call. It takes seconds with `vendor/`, so
 /// the click in events.xml only looks the result up.
-fn collect_dispatches(usages: &mut Usages, project: &host::Project, vendor: bool) {
+fn collect_dispatches(usages: &mut Usages, project: &host::Project, vendor: bool) -> bool {
     let query = TextQuery {
         pattern: "dispatch(".into(),
         regex: false,
@@ -339,7 +381,7 @@ fn collect_dispatches(usages: &mut Usages, project: &host::Project, vendor: bool
                 openidea_plugin::LogLevel::Warn,
                 &format!("event dispatch search failed: {error}"),
             );
-            return;
+            return false;
         }
     };
     for hit in found.matches {
@@ -360,6 +402,7 @@ fn collect_dispatches(usages: &mut Usages, project: &host::Project, vendor: bool
             });
         }
     }
+    true
 }
 
 #[cfg(test)]

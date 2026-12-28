@@ -14,8 +14,18 @@ use openidea_plugin::{
     register_plugin,
 };
 use openidea_plugin::{Diagnostic, Location, Position, Range};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
+
+/// Start of the id of the timer that rebuilds a project's stored index.
+const RESCAN: &str = "rescan:";
+/// The IDE answers `find_files` from its own index, partial while it is still
+/// being built, and says nothing when it is done: the number of files found is
+/// asked for this often until it stops growing.
+const CHECK_MS: u32 = 15_000;
+/// Checks after which the index is built whatever the number does.
+const MAX_CHECKS: u32 = 40;
 
 #[derive(Default)]
 pub struct MagentoPlugin {
@@ -25,6 +35,10 @@ pub struct MagentoPlugin {
     index: Option<Rc<model::ModuleIndex>>,
     /// The root whose indexing was cancelled: not started again by itself.
     cancelled: Option<String>,
+    /// Roots whose index was, or is due to be, built again since the IDE started.
+    checked: HashSet<String>,
+    /// Files found at the last check of a root, and the checks made.
+    found: HashMap<String, (usize, u32)>,
     /// Markers by document path, with the text they were computed from.
     markers: HashMap<String, (String, Vec<LineMarker>)>,
 }
@@ -79,7 +93,11 @@ impl Plugin for MagentoPlugin {
                 .iter()
                 .any(|name| p.ends_with(name))
         });
-        let index = if rebuild {
+        let due = events
+            .iter()
+            .any(|e| matches!(e, Event::Timer(id) if id.starts_with(RESCAN)));
+        let rescan = due && self.settled(&project, &root);
+        let index = if rebuild || rescan {
             Some(index::reload(&project, &root))
         } else {
             index::cached(&project, &root)
@@ -99,8 +117,26 @@ impl Plugin for MagentoPlugin {
                 self.cancelled = Some(root.clone());
             }
         }
-        if let Some(usages) = self.usages.as_mut().filter(|u| u.root == root) {
+        if rescan {
+            // Cancelled: the stored one stays.
+            if let Some(fresh) = index::build_usages(&project, &index) {
+                self.usages = Some(fresh);
+                loaded = true;
+            }
+        } else if let Some(usages) = self.usages.as_mut().filter(|u| u.root == root) {
             index::update_usages(&project, &index, usages, &paths);
+        }
+        // Built without the events: build again the next time the project is seen.
+        if self.usages.as_ref().is_some_and(|u| u.partial) {
+            self.checked.remove(&root);
+        }
+        // What was stored, or has just been built while the IDE was still
+        // indexing, may be incomplete: build once more when that is over.
+        if !due
+            && self.usages.as_ref().is_some_and(|u| u.root == root)
+            && self.checked.insert(root.clone())
+        {
+            schedule_check(&root);
         }
         // The IDE keeps a tab's markers until told they are stale.
         if loaded || changed {
@@ -278,6 +314,18 @@ impl Providers for MagentoPlugin {
     }
 }
 
+fn schedule_check(root: &str) {
+    let mut hasher = DefaultHasher::new();
+    root.hash(&mut hasher);
+    let id = format!("{RESCAN}{:x}", hasher.finish());
+    if let Err(error) = host::schedule(&id, CHECK_MS) {
+        host::log(
+            openidea_plugin::LogLevel::Warn,
+            &format!("scheduling the index rebuild failed: {error}"),
+        );
+    }
+}
+
 /// Has the IDE ask for the markers of the file at the absolute `path` again.
 fn refresh_markers(project: &host::Project, path: &str) {
     // The host only takes a path relative to the project.
@@ -335,6 +383,20 @@ impl MagentoPlugin {
     fn reindexed(&mut self, usages: Option<model::Usages>, root: &str) {
         self.cancelled = usages.is_none().then(|| root.to_owned());
         self.usages = usages;
+    }
+
+    /// Whether the IDE finds as many files as at the last check; if not, checks
+    /// again later.
+    fn settled(&mut self, project: &host::Project, root: &str) -> bool {
+        let files = index::count_files(project);
+        let (last, checks) = self.found.get(root).copied().unwrap_or_default();
+        if checks > 0 && (files == last || checks >= MAX_CHECKS) {
+            self.found.remove(root);
+            return true;
+        }
+        self.found.insert(root.to_owned(), (files, checks + 1));
+        schedule_check(root);
+        false
     }
 
     /// The usages of `root`, loaded from storage once.
@@ -1724,5 +1786,66 @@ mod tests {
         for (_, path) in mock.line_marker_refreshes() {
             assert!(path.is_none_or(|p| p.starts_with("app/")));
         }
+    }
+
+    fn fire(p: &mut MagentoPlugin, mock: &MockHost) -> bool {
+        let Some((id, delay)) = mock.timers().into_iter().next() else {
+            return false;
+        };
+        assert_eq!(delay, CHECK_MS);
+        let fired = mock.fire_timer(&id).unwrap();
+        p.handle_events(&[fired], &mock.invocation());
+        true
+    }
+
+    #[test]
+    fn an_index_built_while_the_ide_was_indexing_is_built_again() {
+        let mock = workspace();
+        let mut p = MagentoPlugin::default();
+        p.handle_events(&[], &mock.invocation());
+        let di = || index::stored("/project").unwrap().di.len();
+        assert_eq!(di(), 1);
+        // The IDE finds more files between the checks, without a change event.
+        let add = |name: &str| {
+            mock.add_file(
+                &format!("app/code/Acme/{name}/etc/di.xml"),
+                "<config><preference for=\"A\\B\" type=\"C\\D\"/></config>",
+            );
+        };
+        add("One");
+        assert!(fire(&mut p, &mock));
+        add("Two");
+        assert!(fire(&mut p, &mock));
+        assert_eq!(di(), 1, "still growing");
+        assert!(fire(&mut p, &mock));
+        assert_eq!(di(), 3);
+        assert!(
+            index::usages("/project")
+                .unwrap()
+                .classes
+                .contains_key("C\\D")
+        );
+        p.handle_events(&[], &mock.invocation());
+        assert!(!fire(&mut p, &mock), "once a session");
+    }
+
+    #[test]
+    fn a_failed_event_search_is_not_stored_and_is_retried() {
+        let mock = workspace();
+        mock.on_search(|_, _| Err(Error::Failed("project closed".into())));
+        let mut p = MagentoPlugin::default();
+        p.handle_events(&[], &mock.invocation());
+        assert!(
+            index::usages("/project").is_none(),
+            "incomplete, so not stored"
+        );
+        mock.on_search(|_, _| {
+            Ok(TextSearch {
+                matches: Vec::new(),
+                limit_hit: false,
+            })
+        });
+        while fire(&mut p, &mock) {}
+        assert!(index::usages("/project").is_some());
     }
 }
